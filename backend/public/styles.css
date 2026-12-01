@@ -5916,3 +5916,24 @@ h2, h3 { letter-spacing: -0.02em; }
   color: var(--text-main);
   font-size: 12.5px;
 }
+
+/* ---- Desktop: collapsible sidebar (menu button toggles icons-only) ---- */
+@media (min-width: 861px) {
+  .menu-toggle { display: inline-flex; }
+  body { transition: grid-template-columns 0.2s ease; }
+  body.nav-collapsed { grid-template-columns: 76px 1fr; }
+  body.nav-collapsed .sidebar { padding: 24px 10px 20px; overflow: hidden; }
+  body.nav-collapsed .brand { justify-content: center; padding: 4px 0; }
+  body.nav-collapsed .brand-text,
+  body.nav-collapsed .nav-group-title,
+  body.nav-collapsed .nav-item > span,
+  body.nav-collapsed .sync-all-btn > span { display: none; }
+  body.nav-collapsed .auth-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+  body.nav-collapsed .auth-row .btn { width: 100%; padding: 6px 0; font-size: 11px; }
+  body.nav-collapsed .nav-group { gap: 4px; }
+  body.nav-collapsed .nav-item { justify-content: center; padding: 10px 0; gap: 0; }
+  body.nav-collapsed .sync-all-btn { padding: 12px 0; gap: 0; }
+}
+@media (min-width: 861px) and (prefers-reduced-motion: reduce) {
+  body { transition: none; }
+}
