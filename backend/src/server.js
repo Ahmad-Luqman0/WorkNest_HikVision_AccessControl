@@ -16,6 +16,7 @@ import { startScheduler, runExpiryPass, runCredentialSync, runOnlineCheck, syncC
 import { securityHeaders, loginRateLimiter, hardwareRateLimiter, apiRateLimiter } from './security.js';
 import { notFoundHandler, errorHandler, asyncHandler, BadRequestError } from './errors.js';
 import { categoryLabel } from './eventCategories.js';
+import { listDuplicateGroups, compareById, buildPlan, mergePrepare, mergeDevices, mergeFinalize, collectRecords, loadEvidence, duplicateIndex, holderName } from './duplicates.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -525,10 +526,12 @@ app.post('/api/consistency/fix', hardwareRateLimiter, async (req, res) => {
     const onlyIds = Array.isArray(req.body?.only_device_ids) && req.body.only_device_ids.length
       ? new Set(req.body.only_device_ids.map(Number))
       : null;
-    const r = await syncCredentialGroup(members, onlyIds);
+    const r = await syncCredentialGroup(members, onlyIds, { retryConflicts: true });
     invalidateRoster();
-    logSync(null, null, 'consistency-fix', true, { employeeNo, name, copied: r.copied, machines: members.length });
-    res.json({ ok: true, machines: members.length, copied: r.copied });
+    // A refusal "already registered under #N" is NOT a copy — report it as a conflict.
+    const conflicts = await Promise.all(r.conflicts.map(async (c) => ({ ...c, duplicateName: await holderName(c.duplicateWith) })));
+    logSync(null, null, 'consistency-fix', !conflicts.length && !r.needsRecapture.length, { employeeNo, name, copied: r.copied, conflicts: conflicts.length, needsRecapture: r.needsRecapture.length, machines: members.length });
+    res.json({ ok: true, machines: members.length, copied: r.copied, conflicts, needsRecapture: r.needsRecapture });
   } catch (e) {
     res.status(502).json({ ok: false, error: String(e.message || e) });
   }
@@ -684,10 +687,75 @@ app.get('/api/consistency', async (req, res) => {
         });
       }
     }
+    // A "missing fingerprint/face" on a machine where ANOTHER record of the same
+    // person holds it is not a copy problem: the machine refuses the same finger
+    // under a second number. Re-label those so the dashboard offers Compare & merge.
+    try {
+      const recs = new Map();
+      for (const p of people.values()) {
+        if (!recs.has(p.employeeNo)) recs.set(p.employeeNo, { employeeNo: p.employeeNo, name: p.name, names: new Map(), machines: [] });
+        const r = recs.get(p.employeeNo);
+        for (const m of p.machines) r.machines.push({ device_id: m.dev?.id, name: m.device, fp: m.fp, face: m.face, cards: m.cards });
+      }
+      const idx = duplicateIndex(recs, await loadEvidence());
+      for (const iss of issues) {
+        if ((iss.type !== 'fp-differ' && iss.type !== 'face-differ') || !idx.has(iss.employeeNo)) continue;
+        const kind = iss.type === 'fp-differ' ? 'fp' : 'face';
+        const { others, group } = idx.get(iss.employeeNo);
+        const holders = others.filter((no) => (recs.get(no)?.machines || []).some((m) => iss.missing_ids.includes(m.device_id) && m[kind] > 0));
+        if (!holders.length) continue;
+        const hn = holders.map((no) => `#${no} ${recs.get(no).name}`).join(', ');
+        iss.type = 'duplicate-person';
+        iss.kind = kind === 'fp' ? 'fingerprint' : 'face';
+        iss.duplicateOf = holders.map((no) => ({ employeeNo: no, name: recs.get(no).name }));
+        iss.group = group.members;
+        iss.detail = `${iss.name || '#' + iss.employeeNo} (#${iss.employeeNo}) is the same person as ${hn}: the ${iss.kind} is registered under the other number on ${iss.missing_ids.length} machine(s), and a machine refuses the same ${iss.kind} under a second number. Copying cannot fix this — compare the two records and merge them into one.`;
+      }
+    } catch { /* classification is best-effort */ }
     res.json({ ok: true, checked: per.length, issues });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e) });
   }
+});
+
+// ---- Duplicate people: the same person registered under two employee numbers ----
+// list -> compare -> preview (dry run) -> merge (prepare / devices / finalize)
+const adminOnly = (req, res) => {
+  if ((req.auth?.role || 'user') === 'admin') return true;
+  res.status(403).json({ ok: false, error: 'Only dashboard admins can merge duplicate people.' });
+  return false;
+};
+app.get('/api/duplicates', async (req, res) => {
+  try { res.json({ ok: true, ...(await listDuplicateGroups()) }); }
+  catch (e) { res.status(500).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get('/api/duplicates/compare', async (req, res) => {
+  try {
+    const members = String(req.query.members || '').split(',').map((x) => x.trim()).filter(Boolean);
+    res.json({ ok: true, ...(await compareById(members)) });
+  } catch (e) { res.status(400).json({ ok: false, error: String(e.message || e) }); }
+});
+app.post('/api/duplicates/preview', async (req, res) => {
+  try { res.json({ ok: true, plan: await buildPlan(req.body || {}) }); }
+  catch (e) { res.status(400).json({ ok: false, error: String(e.message || e) }); }
+});
+app.post('/api/duplicates/merge', hardwareRateLimiter, async (req, res) => {
+  if (!adminOnly(req, res)) return;
+  const b = req.body || {};
+  if (b.confirm !== true) return res.status(400).json({ ok: false, error: 'The merge must be confirmed.' });
+  try {
+    if (b.phase === 'prepare') {
+      logAudit(req.auth?.username || 'admin', 'MERGE_DUPLICATE_START', `#${b.keepNo} <- ${(b.removeNos || []).map((n) => '#' + n).join(', ')}`, req.ip, { keepNo: b.keepNo, removeNos: b.removeNos, deviceIds: b.deviceIds });
+      return res.json({ ok: true, ...(await mergePrepare(b)) });
+    }
+    if (b.phase === 'devices') return res.json({ ok: true, ...(await mergeDevices(b)) });
+    if (b.phase === 'finalize') {
+      const r = await mergeFinalize(b);
+      if (r.ok) logAudit(req.auth?.username || 'admin', 'MERGE_DUPLICATE_DONE', `#${b.keepNo} <- ${(b.removeNos || []).map((n) => '#' + n).join(', ')}`, req.ip, { removed: r.removed });
+      return res.json(r);
+    }
+    res.status(400).json({ ok: false, error: 'unknown phase' });
+  } catch (e) { res.status(502).json({ ok: false, error: String(e.message || e) }); }
 });
 
 app.get('/api/expiring', async (req, res) => {

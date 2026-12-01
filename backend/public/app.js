@@ -1,6 +1,7 @@
 // No-build SPA for the Hik co-working dashboard.
 // Every API response goes through handle(): a 401 anywhere pops the login
 // screen instead of failing silently.
+import { createDuplicatesUi } from '/duplicates.js';
 let _loggingInOrReloading = false;
 async function handle(res) {
   if (res.status === 401) {
@@ -251,11 +252,21 @@ function showCloudBlockedBar(blocked) {
 }
 
 function openModal(html) {
+  $('#modal').style.width = ''; // wide dialogs (Duplicate people) set their own width after opening
   $('#modal').innerHTML = html;
   $('#modalBackdrop').hidden = false;
 }
 
 function closeModal() { $('#modalBackdrop').hidden = true; }
+
+// Duplicate people: compare & merge the same person registered under two numbers.
+let _dupUi = null;
+const dupUi = () => (_dupUi ||= createDuplicatesUi({
+  api, openModal, closeModal, confirmDialog, toast, progressBar, runBatched, esc,
+  role: () => dashRole,
+  onChanged: () => { try { invalidateConsistencyView(); } catch { /* page not open */ } },
+}));
+function invalidateConsistencyView() { if (current === 'users' && typeof _usersDevsRef !== 'undefined' && _usersDevsRef) loadUsersTable(_usersDevsRef); }
 $('#modalBackdrop').addEventListener('click', (e) => { if (e.target.id === 'modalBackdrop') closeModal(); });
 
 function confirmDialog({ title = 'Confirm Action', message = '', confirmText = 'Confirm', cancelText = 'Cancel', danger = false } = {}) {
@@ -1743,7 +1754,7 @@ const ACTION_LABELS = {
   test: 'Connection test', 'add-user': 'User added', 'delete-user': 'User deleted',
   'capture-fingerprint': 'Fingerprint captured', 'store-fingerprint': 'Fingerprint enrolled',
   'capture-card': 'Card read', 'store-card': 'Card attached', 'delete-card': 'Card removed',
-  'capture-face': 'Face captured', 'store-face': 'Face enrolled', 'card-expiry': 'Card expiry applied',
+  'merge-duplicate': 'Duplicate person merged', 'capture-face': 'Face captured', 'store-face': 'Face enrolled', 'card-expiry': 'Card expiry applied',
   'time-sync': 'Clock synced', online: 'Machine back online', offline: 'Machine went offline',
   'sync-fingerprint': 'Fingerprint auto-synced', 'sync-card': 'Card auto-synced', 'sync-face': 'Face auto-synced',
   'edit-user': 'User edited', 'delete-face': 'Face removed',
@@ -1841,7 +1852,8 @@ async function dashboard() {
         if (slot) slot.innerHTML = '';
         return;
       }
-      slot.innerHTML = `<div class="notice-banner">${c.issues.length} credential mismatch${c.issues.length === 1 ? '' : 'es'} between machines (cards/fingerprints/faces differ) — open <b>Users</b> for details.</div>`;
+      const nDup = c.issues.filter((i) => i.type === 'duplicate-person').length;
+      slot.innerHTML = `<div class="notice-banner">${c.issues.length} credential mismatch${c.issues.length === 1 ? '' : 'es'} between machines (cards/fingerprints/faces differ)${nDup ? ` — ${nDup} of them are the same person registered twice` : ''} — open <b>Users</b> for details.</div>`;
       slot.firstElementChild.addEventListener('click', () => go('users'));
     }).catch(() => { });
 
@@ -2964,6 +2976,9 @@ async function users() {
           </button>
         </div>
 
+        <button class="btn sm" id="u_dups" title="Same person registered under two employee numbers — compare and merge into one record">
+          Duplicate people
+        </button>
         <button class="btn sm" id="u_sync_all" title="Harmonize all credentials (faces, fingerprints, cards) across all machines. Background auto-sync is active.">
           ${ICONS.sync} Sync all to machines
         </button>
@@ -2982,6 +2997,8 @@ async function users() {
   $('#u_dev').addEventListener('change', (e) => { _usersDevId = e.target.value === 'all' ? 'all' : Number(e.target.value); loadUsersTable(devs); });
   $('#u_refresh').addEventListener('click', () => loadUsersTable(devs));
   $('#u_sync_all')?.addEventListener('click', () => triggerFleetSyncAll(devs));
+  _usersDevsRef = devs;
+  $('#u_dups')?.addEventListener('click', () => dupUi().openList());
   $('#u_add').addEventListener('click', () => addUserModal(_usersDevId === 'all' ? devs[0] : devs.find((d) => d.id == _usersDevId), devs, _usersDevId === 'all'));
   $('#u_import')?.addEventListener('click', () => importUsersModal(devs));
   $('#u_daypass').addEventListener('click', () => dayPassModal(devs));
@@ -3023,6 +3040,7 @@ async function users() {
   loadUsersTable(devs);
 }
 
+let _usersDevsRef = null;
 async function triggerFleetSyncAll(devs) {
   const ok = await confirmDialog({
     title: 'Sync All Credentials Across Machines',
@@ -3570,22 +3588,33 @@ async function loadUsersTable(devs) {
       const cell = holder.querySelector(`tr[data-rowidx="${i}"] td:nth-last-child(2)`);
       if (cell) cell.insertAdjacentHTML('beforeend', ' <span class="badge pending" title="Credentials differ between machines — see the notice above">differs</span>');
     });
+    const nDupIss = c.issues.filter((i) => i.type === 'duplicate-person').length;
     document.getElementById('consistencyNote').innerHTML = `
       <div class="notice-banner" style="cursor:default">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
           <div>
             <b>${c.issues.length} credential mismatch${c.issues.length === 1 ? '' : 'es'} between machines</b> — the dashboard compared ${c.checked} reachable machine${c.checked === 1 ? '' : 's'}.
+            ${nDupIss ? `<br><b>${nDupIss}</b> of them ${nDupIss === 1 ? 'is' : 'are'} the <b>same person registered under two employee numbers</b> — copying cannot fix that; compare and merge the two records.` : ''}
           </div>
-          <button class="btn sm primary" id="bannerSyncAllBtn" style="white-space:nowrap;display:inline-flex;align-items:center;gap:6px;">
-            ${ICONS.sync} Fix & Sync All Discrepancies
-          </button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${nDupIss ? '<button class="btn sm primary" id="bannerDupBtn" style="white-space:nowrap">Compare &amp; merge duplicates</button>' : ''}
+            <button class="btn sm ${nDupIss ? '' : 'primary'}" id="bannerSyncAllBtn" style="white-space:nowrap;display:inline-flex;align-items:center;gap:6px;">
+              ${ICONS.sync} Fix & Sync All Discrepancies
+            </button>
+          </div>
         </div>
         <details style="margin-top:6px"><summary style="cursor:pointer">Show details</summary>
           <ul style="margin:8px 0 0 18px; padding:0">${c.issues.map((i, n) => `<li style="margin-bottom:6px">${esc(i.detail)}
-            ${i.employeeNo !== undefined && i.type !== 'card-conflict' ? `<button class="btn sm" style="margin-left:8px" data-fixmm="${n}">Copy missing to ${esc(i.name || '#' + i.employeeNo)}'s machines</button>` : ''}</li>`).join('')}</ul>
+            ${i.type === 'duplicate-person' ? `<button class="btn sm primary" style="margin-left:8px" data-dupcmp="${n}">Compare &amp; merge</button>`
+              : (i.employeeNo !== undefined && i.type !== 'card-conflict' ? `<button class="btn sm" style="margin-left:8px" data-fixmm="${n}">Copy missing to ${esc(i.name || '#' + i.employeeNo)}'s machines</button>` : '')}</li>`).join('')}</ul>
         </details>
       </div>`;
     $('#bannerSyncAllBtn')?.addEventListener('click', () => triggerFleetSyncAll(devs));
+    $('#bannerDupBtn')?.addEventListener('click', () => dupUi().openList());
+    document.querySelectorAll('[data-dupcmp]').forEach((b) => b.addEventListener('click', () => {
+      const iss = c.issues[Number(b.dataset.dupcmp)];
+      dupUi().openCompare(iss.group && iss.group.length ? iss.group : [iss.employeeNo, ...(iss.duplicateOf || []).map((x) => x.employeeNo)]);
+    }));
     document.querySelectorAll('[data-fixmm]').forEach((b) => b.addEventListener('click', async () => {
       const iss = c.issues[Number(b.dataset.fixmm)];
       b.disabled = true;
@@ -3595,15 +3624,16 @@ async function loadUsersTable(devs) {
       const chunks = [];
       for (let i = 0; i < allIds.length; i += 10) chunks.push(allIds.slice(i, i + 10));
       const bar = progressBar(allIds.length, `Copying to ${iss.name || '#' + iss.employeeNo} —`);
-      let copied = 0;
+      const agg = { copied: 0, conflicts: [], needsRecapture: [] };
       let err = null;
       await runBatched(chunks, async (chunk) => {
         const r = await api.post('/consistency/fix', { employeeNo: iss.employeeNo, name: iss.name || '', only_device_ids: chunk });
-        if (r.ok) copied += r.copied || 0;
+        if (r.ok) { agg.copied += r.copied || 0; agg.conflicts.push(...(r.conflicts || [])); agg.needsRecapture.push(...(r.needsRecapture || [])); }
         else err = r.error || 'error';
       }, bar, 1);
       bar.close();
-      toast(err && !copied ? `Failed: ${err}` : `Done — copied ${copied} credential(s)`, err && !copied ? 'err' : 'ok');
+      if (err && !agg.copied && !agg.conflicts.length && !agg.needsRecapture.length) toast(`Failed: ${err}`, 'err');
+      else await dupUi().reportOutcome(iss.name || '#' + iss.employeeNo, iss.employeeNo, agg);
       if (current === 'users') loadUsersTable(devs);
     }));
   }).catch(() => { });
@@ -3865,8 +3895,10 @@ function enrollFace(entry, devs) {
       });
       const repBad = (r.replicated || []).filter((x) => !x.ok);
       const repOk = (r.replicated || []).filter((x) => x.ok);
-      if (!r.ok) toast(`Failed: ${r.error || 'no face captured'}`, 'err');
-      else if (repBad.length) toast(`Enrolled on ${dev.name}, but copy failed on ${repBad.map((x) => x.device).join(', ')}`, 'err');
+      if (!r.ok && r.duplicate) await dupUi().reportDuplicate(r.duplicate, r.error, u.employeeNo);
+      else if (!r.ok) toast(`Failed: ${r.error || 'no face captured'}`, 'err');
+      else if ((r.duplicates || []).length) await dupUi().reportDuplicate(r.duplicates[0], `Face enrolled on ${dev.name}, but ${repBad.length} machine${repBad.length === 1 ? '' : 's'} refused it. ${repBad.find((x) => x.duplicate)?.error || ''}`, u.employeeNo);
+      else if (repBad.length) toast(`Enrolled on ${dev.name}, but copy failed on ${repBad.map((x) => x.device).join(', ')}: ${repBad[0].error || ''}`, 'err');
       else toast(`Face enrolled${repOk.length ? ` on ${1 + repOk.length} machines` : ''}`, 'ok');
       if ($('#u_table')) loadUsersTable(devs);
     } finally { captureBusy = false; }
@@ -3911,7 +3943,11 @@ async function captureFp(srcDev, employeeNo, devs, replicateIds = [], fingerNo =
     const r = await api.post(`/devices/${srcDev.id}/users/${encodeURIComponent(employeeNo)}/capture-fingerprint`, { replicate_device_ids: extra, fingerNo });
     const repBad = (r.replicated || []).filter((x) => !x.ok);
     const repOk = (r.replicated || []).filter((x) => x.ok);
-    if (!r.ok) toast(`Failed: ${r.error || 'no finger / timeout'}`, 'err');
+    if (!r.ok && r.duplicate) await dupUi().reportDuplicate(r.duplicate, r.error, employeeNo);
+    else if (!r.ok) toast(`Failed: ${r.error || 'no finger / timeout'}`, 'err');
+    else if ((r.duplicates || []).length) {
+      await dupUi().reportDuplicate(r.duplicates[0], `Enrolled on ${srcDev.name}, but ${repBad.length} machine${repBad.length === 1 ? '' : 's'} refused it (${repBad.map((x) => x.device).slice(0, 4).join(', ')}${repBad.length > 4 ? ', …' : ''}). ${repBad.find((x) => x.duplicate)?.error || ''}`, employeeNo);
+    }
     else if (repBad.length) toast(`Enrolled on ${srcDev.name}, but copy failed on ${repBad.map((x) => x.device).join(', ')}: ${repBad[0].error || ''}`, 'err');
     else toast(`Fingerprint enrolled${repOk.length ? ` on ${1 + repOk.length} machines` : ''}${r.quality ? ` (quality ${r.quality})` : ''}`, 'ok');
     if (devs && $('#u_table')) loadUsersTable(devs);
@@ -4611,6 +4647,7 @@ async function accessModal(srcDev, employeeNo, name, devs) {
     for (let i = 0; i < allIds.length; i += 8) chunks.push(allIds.slice(i, i + 8));
     const bar = progressBar(allIds.length, 'Applying access —');
     const results = [];
+    const cred = { copied: 0, conflicts: [], needsRecapture: [] };
     let reqError = null;
     await runBatched(chunks, async (chunk) => {
       const rr = await api.post(`/devices/${srcDev.id}/users/${encodeURIComponent(employeeNo)}/access`, {
@@ -4618,8 +4655,10 @@ async function accessModal(srcDev, employeeNo, name, devs) {
         valid_ends: validEnds,
         only_ids: chunk,
       });
-      if (rr.ok) results.push(...(rr.results || []));
-      else reqError = rr.error || 'error';
+      if (rr.ok) {
+        results.push(...(rr.results || []));
+        if (rr.credentials) { cred.copied += rr.credentials.copied || 0; cred.conflicts.push(...(rr.credentials.conflicts || [])); cred.needsRecapture.push(...(rr.credentials.needsRecapture || [])); }
+      } else reqError = rr.error || 'error';
     }, bar, 4);
     bar.close();
     if (reqError && !results.length) { toast(`Failed: ${reqError}`, 'err'); return; }
@@ -4628,6 +4667,8 @@ async function accessModal(srcDev, employeeNo, name, devs) {
     const changed = results.filter((x) => ['granted', 'unblocked', 'blocked', 'updated'].includes(x.state)).length;
     const extra = queued ? ` · ${queued} offline queued (auto-applies when back)` : '';
     toast(errs.length ? `${changed} changed, ${errs.length} failed: ${errs.map((e) => e.device).join(', ')}${extra}` : `Access updated (${changed} change${changed === 1 ? '' : 's'})${extra}`, errs.length ? 'err' : 'ok');
+    // Newly added machines also got the person's fingerprints/cards/face — say honestly what could not be copied.
+    if (cred.conflicts.length || cred.needsRecapture.length) await dupUi().reportOutcome(name || '#' + employeeNo, employeeNo, cred);
     if ($('#u_table')) loadUsersTable(devs);
   });
 }

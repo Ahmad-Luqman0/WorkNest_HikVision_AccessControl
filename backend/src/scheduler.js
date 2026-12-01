@@ -186,21 +186,45 @@ export async function runCredentialSync() {
   }
 
   let copied = 0;
+  const conflicts = [];
   for (const members of groups.values()) {
     if (members.length < 2) continue;
-    copied += (await syncCredentialGroup(members)).copied;
+    const r = await syncCredentialGroup(members);
+    copied += r.copied;
+    conflicts.push(...r.conflicts);
   }
   if (copied > 0) invalidateRoster();
-  return { copied };
+  return { copied, conflicts: conflicts.length };
+}
+
+// A machine refuses to enroll a finger that is already registered under a
+// DIFFERENT employee number ("Duplicate fingerprint of employee #1054"). That
+// is NOT a copy: it means the same physical person exists as two records. The
+// refusal is remembered here so the periodic sync does not hammer the machines
+// every 5 minutes; a manual Fix (retryConflicts) always tries again.
+const _dupRefused = new Map(); // `${deviceId}:${emp}:${finger}` -> { at, duplicateWith }
+const DUP_RETRY_MS = 6 * 3600000;
+function recentDupRefusal(deviceId, emp, fid) {
+  const e = _dupRefused.get(`${deviceId}:${emp}:${fid}`);
+  return e && Date.now() - e.at < DUP_RETRY_MS ? e : null;
 }
 
 // Copy the union of ONE person's fingerprints, cards and face template to
 // every machine in `members` ([{dev, u}]) that lacks them. Used by the
 // periodic credential sync and by the dashboard's per-person Fix button.
-export async function syncCredentialGroup(members, onlyDeviceIds = null) {
+// Returns { copied, conflicts, needsRecapture }:
+//  - copied: credentials really written to a machine (a refusal is NOT counted)
+//  - conflicts: machines that refused because the finger is registered under
+//    another employee number there (the same person has two records)
+//  - needsRecapture: credentials that exist somewhere but no template is
+//    available to copy (machines cannot export it, vault empty) — re-scan once
+export async function syncCredentialGroup(members, onlyDeviceIds = null, opts = {}) {
   let copied = 0;
-  if (members.length < 2) return { copied };
+  const conflicts = [];
+  const needsRecapture = [];
+  if (members.length < 2) return { copied, conflicts, needsRecapture };
   const employeeNo = String(members[0].u.employeeNo);
+  const personName = members[0].u.name;
   // onlyDeviceIds: write just to these machines (the union is still read from
   // ALL members so nothing is missed) — lets the UI batch for progress.
   const writable = (m) => !onlyDeviceIds || onlyDeviceIds.has(m.dev.id);
@@ -217,13 +241,23 @@ export async function syncCredentialGroup(members, onlyDeviceIds = null) {
     }))).filter(Boolean);
     const union = new Map();
     try {
-      for (const v of await getFpTemplates(employeeNo, members[0].u.name)) union.set(Number(v.finger_no) || 1, v.template);
+      for (const v of await getFpTemplates(employeeNo, personName)) union.set(Number(v.finger_no) || 1, v.template);
     } catch { /* vault unavailable — machine reads only */ }
     for (const s of sets) for (const p of s.prints) if (!union.has(p.fingerPrintID)) union.set(p.fingerPrintID, p.fingerData);
     // Anything a machine exported that the vault lacks: vault it now, so the
     // template survives even if every machine holding it dies later.
     for (const s of sets) for (const p of s.prints) {
-      if (p.fingerData) saveFpTemplate(employeeNo, members[0].u.name, p.fingerPrintID || 1, p.fingerData).catch(() => {});
+      if (p.fingerData) saveFpTemplate(employeeNo, personName, p.fingerPrintID || 1, p.fingerData).catch(() => {});
+    }
+    const maxFP = Math.max(0, ...members.map((m) => Number(m.u.numOfFP) || 0));
+    const lacking = members.filter((m) => writable(m) && (Number(m.u.numOfFP) || 0) < Math.max(maxFP, union.size));
+    if (maxFP > union.size && lacking.length) {
+      // a finger exists on some machine but there is no template to copy it from
+      needsRecapture.push({
+        employeeNo, name: personName, what: 'fingerprint',
+        deviceIds: lacking.map((m) => m.dev.id),
+        reason: union.size ? `only ${union.size} of ${maxFP} fingerprint template(s) are available to copy` : 'no fingerprint template is stored anywhere and the machines will not export it',
+      });
     }
     await Promise.all(sets.filter((s) => writable(s.m)).map(async (s) => {
       try {
@@ -231,15 +265,26 @@ export async function syncCredentialGroup(members, onlyDeviceIds = null) {
         const have = new Set(s.prints.map((p) => p.fingerPrintID));
         for (const [fid, data] of union) {
           if (have.has(fid)) continue;
+          const prior = !opts.retryConflicts ? recentDupRefusal(s.m.dev.id, employeeNo, fid) : null;
+          if (prior) { // refused recently — report it without poking the machine again
+            conflicts.push({ deviceId: s.m.dev.id, deviceName: s.m.dev.name, employeeNo, duplicateWith: prior.duplicateWith });
+            continue;
+          }
           const r = await isapi.addFingerprint(s.m.dev, employeeNo, data, fid);
-          const ok = r.ok || /alreadyexist/i.test(String(r.subStatusCode || '')) || Boolean(r.duplicateWith);
-          logSync(null, s.m.dev.id, 'sync-fingerprint', ok, {
+          const already = /alreadyexist/i.test(String(r.subStatusCode || ''));
+          logSync(null, s.m.dev.id, 'sync-fingerprint', r.ok || already, {
             employeeNo,
             fingerPrintID: fid,
             ...(r.errorMsg ? { error: r.errorMsg } : {}),
-            ...(r.duplicateWith ? { duplicateWith: r.duplicateWith, note: `Active under employee #${r.duplicateWith}` } : {}),
+            ...(r.duplicateWith ? { duplicateWith: r.duplicateWith, refused: true, note: `Finger is registered under employee #${r.duplicateWith} on this machine — NOT copied` } : {}),
           });
-          if (r.ok || r.duplicateWith) copied++;
+          if (r.duplicateWith) {
+            _dupRefused.set(`${s.m.dev.id}:${employeeNo}:${fid}`, { at: Date.now(), duplicateWith: String(r.duplicateWith) });
+            conflicts.push({ deviceId: s.m.dev.id, deviceName: s.m.dev.name, employeeNo, duplicateWith: String(r.duplicateWith) });
+          } else if (r.ok) {
+            _dupRefused.delete(`${s.m.dev.id}:${employeeNo}:${fid}`);
+            copied++;
+          }
         }
       } catch { /* this machine only — retried next round */ }
     }));
@@ -270,15 +315,14 @@ export async function syncCredentialGroup(members, onlyDeviceIds = null) {
   try {
     const withFace = members.filter((m) => Number(m.u.numOfFace) > 0);
     const without = members.filter((m) => !Number(m.u.numOfFace) && writable(m));
-    if (without.length && (withFace.length || true)) {
-      let faces = [];
-      if (withFace.length) faces = await isapi.readFaces(withFace[0].dev, employeeNo).catch(() => []);
+    if (without.length && withFace.length) {
+      let faces = await isapi.readFaces(withFace[0].dev, employeeNo).catch(() => []);
       if (faces.length) {
         // opportunistically keep the vault current
-        saveFaceTemplate(employeeNo, members[0].u.name, faces[0].modelData).catch(() => {});
+        saveFaceTemplate(employeeNo, personName, faces[0].modelData).catch(() => {});
       } else {
         // no machine can provide it (all lost/offline) — restore from the vault
-        const vaulted = await getFaceTemplate(employeeNo, members[0].u.name).catch(() => null);
+        const vaulted = await getFaceTemplate(employeeNo, personName).catch(() => null);
         if (vaulted) faces = [{ modelData: vaulted }];
       }
       if (faces.length) {
@@ -291,10 +335,16 @@ export async function syncCredentialGroup(members, onlyDeviceIds = null) {
             if (r.ok) copied++;
           } catch { /* this machine only — retried next round */ }
         }));
+      } else {
+        needsRecapture.push({
+          employeeNo, name: personName, what: 'face',
+          deviceIds: without.map((m) => m.dev.id),
+          reason: 'no face template could be read from any machine or the vault',
+        });
       }
     }
   } catch { /* retried next round */ }
-  return { copied };
+  return { copied, conflicts, needsRecapture };
 }
 
 // Keep the machine snapshots themselves fresh WITHOUT anyone opening a
@@ -439,15 +489,19 @@ export async function closeCredentialGaps(maxWrites = 10) {
           if (written >= maxWrites) break;
           for (const v of prints) {
             try {
-              const r = await isapi.addFingerprint(m.dev, emp, v.template, Number(v.finger_no) || 1);
-              const ok = r.ok || /alreadyexist/i.test(String(r.subStatusCode || '')) || Boolean(r.duplicateWith);
+              const fid = Number(v.finger_no) || 1;
+              // refused recently as a duplicate of another number — don't poke again
+              if (recentDupRefusal(m.dev.id, emp, fid)) continue;
+              const r = await isapi.addFingerprint(m.dev, emp, v.template, fid);
+              const ok = r.ok || /alreadyexist/i.test(String(r.subStatusCode || ''));
               logSync(null, m.dev.id, 'sync-fingerprint', ok, {
                 employeeNo: emp,
-                fingerPrintID: Number(v.finger_no) || 1,
+                fingerPrintID: fid,
                 ...(r.errorMsg ? { error: r.errorMsg } : {}),
-                ...(r.duplicateWith ? { duplicateWith: r.duplicateWith, note: `Active under employee #${r.duplicateWith}` } : {}),
+                ...(r.duplicateWith ? { duplicateWith: r.duplicateWith, refused: true, note: `Finger is registered under employee #${r.duplicateWith} on this machine — NOT copied` } : {}),
               });
-              if (r.ok || r.duplicateWith) { written++; invalidateRoster(m.dev.id); }
+              if (r.duplicateWith) _dupRefused.set(`${m.dev.id}:${emp}:${fid}`, { at: Date.now(), duplicateWith: String(r.duplicateWith) });
+              else if (r.ok) { written++; invalidateRoster(m.dev.id); }
             } catch { /* unreachable — next pass */ }
           }
         }

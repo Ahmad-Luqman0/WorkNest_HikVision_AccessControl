@@ -183,8 +183,9 @@ const HIK_MESSAGES = {
 export function describe(result) {
   if (!result) return 'Unknown device error';
   if (result.duplicateWith) {
-    return `This fingerprint is already enrolled for employee #${result.duplicateWith}.`;
+    return `This ${result.duplicateKind === 'face' ? 'face' : 'fingerprint'} is already registered under ID #${result.duplicateWith}.`;
   }
+  if (result.duplicateKind === 'face') return 'This face is already registered under another ID.';
   if (result.errorMsg) return result.errorMsg;
   if (result.error) return result.error;
   const sub = result.subStatusCode;
@@ -605,6 +606,7 @@ export async function addFingerprint(device, employeeNo, fingerData, fingerNo = 
       httpStatus: res.status,
       statusString: okAll ? 'OK' : `cardReaderRecvStatus ${st.map((s) => s.cardReaderRecvStatus).join(',')}`,
       duplicateWith: dup?.errorMsg ? String(dup.errorMsg) : null,
+      duplicateKind: dup ? 'fingerprint' : undefined,
       errorMsg: dup ? `Duplicate fingerprint of employee #${dup.errorMsg}` : (st.map((s) => s.errorMsg).filter(Boolean).join(', ') || null),
       raw: res.json(),
     };
@@ -652,7 +654,7 @@ function interpret(res, op) {
     subStatusCode = xmlTag(res.text, 'subStatusCode') || subStatusCode;
   }
   const ok = res.ok && (statusCode === undefined || statusCode === 1);
-  return {
+  const out = {
     ok,
     op,
     httpStatus: res.status,
@@ -661,4 +663,15 @@ function interpret(res, op) {
     subStatusCode,
     raw: j || res.text.slice(0, 300),
   };
+  // A face already enrolled under ANOTHER employee number. 'AlreadyExistFace'
+  // alone means the SAME user already has a face (that is success, handled by
+  // callers); a duplicate-face code means a different person holds it. The
+  // machine usually names the holder in errorMsg / the first employee-like field.
+  if (/Face/.test(op) && !ok && /duplicate.?face|face.?duplicate|faceMatch|sameFace|faceRepeat/i.test(`${subStatusCode || ''} ${statusString || ''} ${j?.errorMsg || ''}`)) {
+    const holder = String(j?.errorMsg ?? j?.duplicateFPID ?? j?.duplicatePID ?? '').match(/\d{1,10}/);
+    out.duplicateKind = 'face';
+    out.duplicateWith = holder ? holder[0] : null;
+    out.ok = false;
+  }
+  return out;
 }

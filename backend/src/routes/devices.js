@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { getAllDevices, getDeviceById, getRow, run, sp, logSync, logAudit, queueOp, isUnreachableErr, saveFpTemplate } from '../db.js';
 import * as isapi from '../isapi.js';
 import { getRoster, getCardTable, invalidateRoster } from '../machineCache.js';
+import { duplicateMessage, holderName } from '../duplicates.js';
+import { syncCredentialGroup } from '../scheduler.js';
 
 export const devicesRouter = Router();
 
@@ -792,7 +794,25 @@ devicesRouter.post('/:id/users/:employeeNo/access', async (req, res) => {
       });
     }
     invalidateRoster();
-    res.json({ ok: true, results });
+    // Newly added machines: copy fingerprints/cards/face there NOW (vault +
+    // whatever the machines export) and report honestly what could not be copied.
+    let credentials = { copied: 0, conflicts: [], needsRecapture: [] };
+    const newIds = new Set(results.filter((r) => r.state === 'granted').map((r) => r.device_id));
+    if (newIds.size) {
+      try {
+        const members = [{ dev: src, u: person }];
+        for (const d of devices.filter((x) => newIds.has(x.id))) {
+          const u = await isapi.getPerson(d, employeeNo).catch(() => null);
+          if (u) members.push({ dev: d, u });
+        }
+        if (members.length > 1) {
+          credentials = await syncCredentialGroup(members, newIds, { retryConflicts: true });
+          credentials.conflicts = await Promise.all(credentials.conflicts.map(async (c) => ({ ...c, duplicateName: await holderName(c.duplicateWith) })));
+          invalidateRoster();
+        }
+      } catch { /* the background sync retries */ }
+    }
+    res.json({ ok: true, results, credentials });
   } catch (e) {
     res.status(502).json({ ok: false, error: String(e.message || e) });
   }
@@ -940,6 +960,12 @@ devicesRouter.post('/:id/users/:employeeNo/role', async (req, res) => {
 
 // Trigger the terminal to capture a fingerprint (it prompts the person to press
 // their finger), then store the captured template against that user on the device.
+// Structured "already registered under another ID" info for the dashboard,
+// including the pair to open in Compare & merge.
+async function dupInfo(kind, employeeNo, duplicateWith) {
+  return { kind, employeeNo: String(employeeNo), duplicateWith: duplicateWith ? String(duplicateWith) : null, duplicateName: duplicateWith ? await holderName(duplicateWith) : null };
+}
+
 devicesRouter.post('/:id/users/:employeeNo/capture-fingerprint', liveOnly, async (req, res) => {
   const dev = await getDeviceById(req.params.id);
   if (!dev) return res.status(404).json({ error: 'not found' });
@@ -949,16 +975,12 @@ devicesRouter.post('/:id/users/:employeeNo/capture-fingerprint', liveOnly, async
     logSync(null, dev.id, 'capture-fingerprint', cap.ok, { employeeNo: req.params.employeeNo, ok: cap.ok, quality: cap.quality, statusString: cap.statusString });
     if (!cap.ok) return res.status(502).json({ ok: false, error: isapi.describe(cap) || 'Capture failed — no finger detected.' });
     const stored = await isapi.addFingerprint(dev, req.params.employeeNo, cap.fingerData, fingerNo);
-    logSync(null, dev.id, 'store-fingerprint', stored.ok, stored);
+    logSync(null, dev.id, 'store-fingerprint', stored.ok, { employeeNo: req.params.employeeNo, ...stored });
     if (!stored.ok) {
-      let errMsg = isapi.describe(stored);
       if (stored.duplicateWith) {
-        try {
-          const dupUser = await getRow('SELECT name FROM dbo.WN_HIK_Employees WHERE employee_no=?', [stored.duplicateWith]);
-          if (dupUser?.name) errMsg = `Duplicate fingerprint — already enrolled for ${dupUser.name} (#${stored.duplicateWith}).`;
-        } catch {}
+        return res.status(502).json({ ok: false, error: await duplicateMessage(stored), duplicate: await dupInfo('fingerprint', req.params.employeeNo, stored.duplicateWith) });
       }
-      return res.status(502).json({ ok: false, error: errMsg });
+      return res.status(502).json({ ok: false, error: isapi.describe(stored) });
     }
     // Vault the template so machines coming online later (or new machines)
     // receive this fingerprint automatically — devices never export them.
@@ -984,15 +1006,11 @@ devicesRouter.post('/:id/users/:employeeNo/capture-fingerprint', liveOnly, async
       if (!hasUser) return null;
       try {
         const rr = await isapi.addFingerprint(rdev, emp, cap.fingerData, fingerNo);
-        logSync(null, rdev.id, 'store-fingerprint', rr.ok, rr);
-        let repErr = rr.ok ? undefined : isapi.describe(rr);
+        logSync(null, rdev.id, 'store-fingerprint', rr.ok, { employeeNo: emp, ...rr });
         if (rr.duplicateWith) {
-          try {
-            const dupUser = await getRow('SELECT name FROM dbo.WN_HIK_Employees WHERE employee_no=?', [rr.duplicateWith]);
-            if (dupUser?.name) repErr = `Duplicate fingerprint of ${dupUser.name} (#${rr.duplicateWith})`;
-          } catch {}
+          return { device: rdev.name, device_id: rdev.id, ok: false, error: await duplicateMessage(rr), duplicate: await dupInfo('fingerprint', emp, rr.duplicateWith) };
         }
-        return { device: rdev.name, ok: rr.ok, error: repErr };
+        return { device: rdev.name, device_id: rdev.id, ok: rr.ok, error: rr.ok ? undefined : isapi.describe(rr) };
       } catch (e) {
         if (isUnreachableErr(e)) {
           await queueOp(rdev.id, 'add-fp', emp, { fingerData: cap.fingerData, fingerNo }).catch(() => {});
@@ -1002,7 +1020,8 @@ devicesRouter.post('/:id/users/:employeeNo/capture-fingerprint', liveOnly, async
       }
     }));
     invalidateRoster();
-    res.json({ ok: true, quality: cap.quality, replicated: replicated.filter(Boolean) });
+    const repl = replicated.filter(Boolean);
+    res.json({ ok: true, quality: cap.quality, replicated: repl, duplicates: repl.filter((x) => x.duplicate).map((x) => x.duplicate) });
   } catch (e) {
     res.status(502).json({ ok: false, error: String(e.message || e) });
   }
@@ -1135,8 +1154,11 @@ devicesRouter.post('/:id/users/:employeeNo/capture-face', liveOnly, async (req, 
     logSync(null, dev.id, 'capture-face', cap.ok, { employeeNo, ok: cap.ok, error: cap.error });
     if (!cap.ok) return res.status(502).json({ ok: false, error: cap.error });
     const stored = await isapi.addFaceByImage(dev, employeeNo, cap.jpeg);
-    logSync(null, dev.id, 'store-face', stored.ok, stored);
-    if (!stored.ok) return res.status(502).json({ ok: false, error: isapi.describe(stored) });
+    logSync(null, dev.id, 'store-face', stored.ok, { employeeNo, ...stored });
+    if (!stored.ok) {
+      if (stored.duplicateKind === 'face') return res.status(502).json({ ok: false, error: await duplicateMessage(stored), duplicate: await dupInfo('face', employeeNo, stored.duplicateWith) });
+      return res.status(502).json({ ok: false, error: isapi.describe(stored) });
+    }
     // Replicate the captured face to the user's other machines.
     const replicateIds = [...new Set((req.body?.replicate_device_ids || []).map(Number))]
       .filter((id) => id && id !== dev.id);
@@ -1146,14 +1168,15 @@ devicesRouter.post('/:id/users/:employeeNo/capture-face', liveOnly, async (req, 
       if (!rdev) continue;
       try {
         const rr = await isapi.addFaceByImage(rdev, employeeNo, cap.jpeg);
-        logSync(null, rdev.id, 'store-face', rr.ok, rr);
-        replicated.push({ device: rdev.name, ok: rr.ok, error: rr.ok ? undefined : isapi.describe(rr) });
+        logSync(null, rdev.id, 'store-face', rr.ok, { employeeNo, ...rr });
+        if (rr.duplicateKind === 'face') replicated.push({ device: rdev.name, device_id: rdev.id, ok: false, error: await duplicateMessage(rr), duplicate: await dupInfo('face', employeeNo, rr.duplicateWith) });
+        else replicated.push({ device: rdev.name, device_id: rdev.id, ok: rr.ok, error: rr.ok ? undefined : isapi.describe(rr) });
       } catch (e) {
         replicated.push({ device: rdev.name, ok: false, error: String(e.message || e) });
       }
     }
     invalidateRoster();
-    res.json({ ok: true, replicated });
+    res.json({ ok: true, replicated, duplicates: replicated.filter((x) => x.duplicate).map((x) => x.duplicate) });
   } catch (e) {
     res.status(502).json({ ok: false, error: String(e.message || e) });
   }
@@ -1285,7 +1308,7 @@ devicesRouter.post('/:id/users/:employeeNo/copy', liveOnly, async (req, res) => 
     const results = await Promise.all(targetIds.map(async (tid) => {
       const dev = await getDeviceById(tid);
       if (!dev) return { device_id: tid, state: 'error', error: 'target not found' };
-      const detail = { cards: 0, fingerprints: 0 };
+      const detail = { cards: 0, fingerprints: 0, conflicts: [] };
       try {
         const record = {
           employeeNo,
@@ -1307,13 +1330,15 @@ devicesRouter.post('/:id/users/:employeeNo/copy', liveOnly, async (req, res) => 
         for (const fp of prints) {
           const p = await isapi.addFingerprint(dev, employeeNo, fp.fingerData, fp.fingerPrintID);
           if (p.ok) detail.fingerprints++;
-          logSync(null, dev.id, 'copy-fingerprint', p.ok, p);
+          else if (p.duplicateWith) detail.conflicts.push({ kind: 'fingerprint', error: await duplicateMessage(p), ...(await dupInfo('fingerprint', employeeNo, p.duplicateWith)) });
+          logSync(null, dev.id, 'copy-fingerprint', p.ok, { employeeNo, ...p });
         }
         detail.faces = 0;
         for (const f of faces) {
           const fr = await isapi.addFaceByModel(dev, employeeNo, f.modelData);
           if (fr.ok) detail.faces++;
-          logSync(null, dev.id, 'copy-face', fr.ok, fr);
+          else if (fr.duplicateKind === 'face') detail.conflicts.push({ kind: 'face', error: await duplicateMessage(fr), ...(await dupInfo('face', employeeNo, fr.duplicateWith)) });
+          logSync(null, dev.id, 'copy-face', fr.ok, { employeeNo, ...fr });
         }
         return { device_id: tid, device: dev.name, state: 'copied', ...detail };
       } catch (e) {
