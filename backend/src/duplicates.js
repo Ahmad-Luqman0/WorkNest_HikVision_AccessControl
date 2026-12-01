@@ -578,8 +578,19 @@ async function mergeOneDevice(dev, ctx) {
           try { prints = await isapi.readFingerprints(dev, String(p.employeeNo)); } catch { /* not exportable */ }
           if (!prints.length) prints = [...fingers].map(([slot, tmpl]) => ({ fingerPrintID: slot, fingerData: tmpl }));
           const d = await isapi.deleteFingerprint(dev, String(p.employeeNo));
-          if (!d.ok) throw new Error(`could not remove the finger from #${p.employeeNo}: ${isapi.describe(d)}`);
-          removed.push({ no: String(p.employeeNo), prints });
+          if (d.ok) { removed.push({ no: String(p.employeeNo), prints }); continue; }
+          // Some models cannot delete one person's fingers ("does not support that operation"): remove the whole duplicate
+          // person here instead (its finger goes with it), and re-create it with its fingers if the move fails.
+          if (!/not ?support|notSupport|invalid ?operation/i.test(`${isapi.describe(d)} ${d.subStatusCode || ''}`)) {
+            throw new Error(`could not remove the finger from #${p.employeeNo}: ${isapi.describe(d)}`);
+          }
+          const del = await isapi.deletePerson(dev, String(p.employeeNo));
+          if (!del.ok && !/notExist/i.test(String(del.subStatusCode || ''))) throw new Error(`could not remove #${p.employeeNo} to free its finger: ${isapi.describe(del)}`);
+          out.steps.push(`removed #${p.employeeNo} (this model cannot delete a finger alone)`);
+          removed.push({ no: String(p.employeeNo), prints, wholePerson: {
+            employeeNo: String(p.employeeNo), name: p.name,
+            validBegin: p.Valid?.beginTime, validEnd: p.Valid?.endTime, enabled: p.Valid ? p.Valid.enable !== false : true,
+            admin: !!p.localUIRight } });
         }
         let addErr = null;
         for (const [slot, tmpl] of missing) {
@@ -593,7 +604,10 @@ async function mergeOneDevice(dev, ctx) {
           if (!(Number(back?.numOfFP) > 0)) addErr = 'the finger could not be read back from the kept record';
         }
         if (addErr) {
-          for (const x of removed) for (const pr of x.prints) await isapi.addFingerprint(dev, x.no, pr.fingerData, pr.fingerPrintID).catch(() => {});
+          for (const x of removed) {
+            if (x.wholePerson) await isapi.upsertPerson(dev, x.wholePerson, 'add').catch(() => {});
+            for (const pr of x.prints) await isapi.addFingerprint(dev, x.no, pr.fingerData, pr.fingerPrintID).catch(() => {});
+          }
           out.steps.push('finger move failed — finger put back on the old number');
           fail(`${addErr} (rolled back, nobody is locked out)`);
           safeToDelete = false;
