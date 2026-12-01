@@ -5919,11 +5919,10 @@ h2, h3 { letter-spacing: -0.02em; }
 
 /* ---- Desktop: collapsible sidebar (menu button toggles icons-only) ---- */
 @media (min-width: 861px) {
-  .menu-toggle { display: inline-flex; width: 36px; height: 36px; padding: 7px; }
-  /* button on the left, breadcrumb and title stacked beside it */
-  .topbar-left { display: grid; grid-template-columns: auto 1fr; column-gap: 14px; row-gap: 3px; align-items: center; }
-  .topbar-left .menu-toggle { grid-row: 1 / span 2; }
-  .topbar-left .breadcrumb, .topbar-left h1 { grid-column: 2; }
+  /* the collapse control lives at the bottom of the sidebar; the header button is phone-only */
+  .menu-toggle { display: none; }
+  .nav-collapse { width: 100%; background: none; border: 0; font: inherit; margin-bottom: 10px; }
+  body.nav-collapsed .nav-collapse .nav-icon { transform: rotate(180deg); }
   body { transition: grid-template-columns 0.2s ease; }
   body.nav-collapsed { grid-template-columns: 76px 1fr; }
   body.nav-collapsed .sidebar { padding: 24px 10px 20px; overflow: hidden; }
@@ -5941,3 +5940,5 @@ h2, h3 { letter-spacing: -0.02em; }
 @media (min-width: 861px) and (prefers-reduced-motion: reduce) {
   body { transition: none; }
 }
+
+@media (max-width: 860px) { .nav-collapse { display: none; } }

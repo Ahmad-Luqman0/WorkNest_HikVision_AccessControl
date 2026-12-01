@@ -1664,19 +1664,22 @@ const isDesktop = () => window.matchMedia('(min-width: 861px)').matches;
 const setCollapsed = (on) => {
   document.body.classList.toggle('nav-collapsed', on);
   try { localStorage.setItem('wn_nav_collapsed', on ? '1' : '0'); } catch { /* private mode */ }
-  const btn = $('#menuToggle');
-  if (btn) { btn.setAttribute('aria-label', on ? 'Expand menu' : 'Collapse menu'); btn.setAttribute('aria-expanded', String(!on)); }
+  const btn = $('#navCollapse');
+  if (btn) {
+    btn.setAttribute('aria-label', on ? 'Expand menu' : 'Collapse menu');
+    btn.setAttribute('aria-expanded', String(!on));
+    btn.title = on ? 'Expand menu' : 'Collapse menu';
+    const label = btn.querySelector('span'); if (label) label.textContent = on ? 'Expand menu' : 'Collapse menu';
+  }
 };
+$('#navCollapse')?.addEventListener('click', () => setCollapsed(!document.body.classList.contains('nav-collapsed')));
 try { if (localStorage.getItem('wn_nav_collapsed') === '1') setCollapsed(true); } catch { /* ignore */ }
 // Icon-only mode: each item keeps its name as a tooltip.
-document.querySelectorAll('.sidebar .nav-item, .sidebar .sync-all-btn').forEach((el) => {
+document.querySelectorAll('.sidebar .nav-item:not(.nav-collapse), .sidebar .sync-all-btn').forEach((el) => {
   const label = el.querySelector('span:last-child')?.textContent?.trim();
   if (label && !el.title) el.title = label;
 });
-$('#menuToggle')?.addEventListener('click', () => {
-  if (isDesktop()) setCollapsed(!document.body.classList.contains('nav-collapsed'));
-  else setNav(!document.body.classList.contains('nav-open'));
-});
+$('#menuToggle')?.addEventListener('click', () => setNav(!document.body.classList.contains('nav-open')));
 $('#sidebarBackdrop')?.addEventListener('click', () => setNav(false));
 
 function go(view) {
