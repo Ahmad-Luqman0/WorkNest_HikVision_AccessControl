@@ -124,8 +124,14 @@
         <span>Collapse menu</span>
       </button>
       <div class="auth-row">
-        <button id="changePass" class="btn sm" type="button">Password</button>
-        <button id="logout" class="btn sm" type="button">Log out</button>
+        <button id="changePass" class="btn sm" type="button" title="Change password" aria-label="Change password">
+          <svg class="auth-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5" /><path d="M10.7 12.3 21 2" /><path d="m16 7 3 3" /><path d="m19 4 2 2" /></svg>
+          <span>Password</span>
+        </button>
+        <button id="logout" class="btn sm" type="button" title="Log out" aria-label="Log out">
+          <svg class="auth-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" /></svg>
+          <span>Log out</span>
+        </button>
       </div>
       <button id="syncAll" class="sync-all-btn">
         <svg class="sync-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">

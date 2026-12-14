@@ -5917,6 +5917,9 @@ h2, h3 { letter-spacing: -0.02em; }
   font-size: 12.5px;
 }
 
+/* Password / Log out icons appear only in the collapsed sidebar */
+.auth-row .auth-icon { display: none; width: 18px; height: 18px; flex-shrink: 0; }
+
 /* ---- Desktop: collapsible sidebar (menu button toggles icons-only) ---- */
 @media (min-width: 861px) {
   /* the collapse control lives at the bottom of the sidebar; the header button is phone-only */
@@ -5931,8 +5934,11 @@ h2, h3 { letter-spacing: -0.02em; }
   body.nav-collapsed .nav-group-title,
   body.nav-collapsed .nav-item > span,
   body.nav-collapsed .sync-all-btn > span { display: none; }
-  body.nav-collapsed .auth-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
-  body.nav-collapsed .auth-row .btn { width: 100%; padding: 6px 0; font-size: 11px; }
+  /* collapsed: Password / Log out become icon buttons, centred like the nav icons */
+  body.nav-collapsed .auth-row { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-bottom: 8px; }
+  body.nav-collapsed .auth-row .btn { flex: none; width: 40px; height: 40px; padding: 0; justify-content: center; }
+  body.nav-collapsed .auth-row .btn > span { display: none; }
+  body.nav-collapsed .auth-row .auth-icon { display: block; }
   body.nav-collapsed .nav-group { gap: 4px; }
   body.nav-collapsed .nav-item { justify-content: center; padding: 10px 0; gap: 0; }
   body.nav-collapsed .sync-all-btn { padding: 12px 0; gap: 0; }
