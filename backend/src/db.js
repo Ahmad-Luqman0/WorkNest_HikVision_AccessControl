@@ -6,6 +6,7 @@ import sql from 'mssql';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isRestricted, isHiddenDevice } from './access.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -417,23 +418,28 @@ const DEVICE_SELECT = `SELECT d.Id AS id, d.Device_Name AS name, d.Host AS host,
     d.Port AS port, d.Use_https AS use_https, d.Username AS username, d.Password AS password,
     d.Location AS location, g.Name AS grp, d.Group_id AS group_id, d.Model AS model,
     d.Serial AS serial, d.Last_seen AS last_seen, d.Online AS online, d.Created_at AS created_at,
-    d.Code AS code
+    d.Code AS code, d.LocationId AS location_id, l.Name AS location_name
   FROM dbo.WN_HIK_Devices d
-  LEFT JOIN dbo.WN_HIK_Groups g ON g.Id = d.Group_id`;
+  LEFT JOIN dbo.WN_HIK_Groups g ON g.Id = d.Group_id
+  LEFT JOIN dbo.WN_Locations l ON l.Id = d.LocationId`;
+// Both lookups honour the request's location scope (see access.js): a
+// non-admin login never receives an admin-only location's machines.
 export async function getDeviceById(id) {
-  return getRow(`${DEVICE_SELECT} WHERE d.Id=?`, [Number(id)]);
+  const dev = await getRow(`${DEVICE_SELECT} WHERE d.Id=?`, [Number(id)]);
+  return dev && isRestricted() && isHiddenDevice(dev) ? null : dev;
 }
 export async function getAllDevices() {
   // Everywhere machines are listed (Machines page, pickers, checklists):
   // entrances first, then meeting rooms, then rooms in number order.
-  return getRows(
+  const rows = await getRows(
     `${DEVICE_SELECT}
-     ORDER BY CASE
+     ORDER BY d.LocationId, CASE
        WHEN LOWER(g.Name) LIKE 'entrance%' THEN 0
        WHEN d.Device_Name LIKE 'Meeting%' THEN 1
        ELSE 2
      END, TRY_CAST(d.Code AS INT), d.Device_Name, d.Id`
   );
+  return isRestricted() ? rows.filter((d) => !isHiddenDevice(d)) : rows;
 }
 
 let _logSyncSubscriber = null;

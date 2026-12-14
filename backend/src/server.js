@@ -12,6 +12,7 @@ import { extRouter, ensureApiKey } from './routes/ext.js';
 import { authRouter, requireAuth } from './auth.js';
 import { syncAllPending, syncEmployee } from './sync.js';
 import { getRoster, getCardTable, invalidateRoster } from './machineCache.js';
+import { scopeMiddleware, asSystem, hiddenDevSql, isRestricted, dropHiddenRows, ADMIN_ONLY_LOCATIONS } from './access.js';
 import { startScheduler, runExpiryPass, runCredentialSync, runOnlineCheck, syncCredentialGroup, replayPendingOps, archiveEvents, sweepFaceVault, syncUsersTable, closeCredentialGaps, syncCardGrants, refreshSnapshots } from './scheduler.js';
 import { securityHeaders, loginRateLimiter, hardwareRateLimiter, apiRateLimiter } from './security.js';
 import { notFoundHandler, errorHandler, asyncHandler, BadRequestError } from './errors.js';
@@ -82,16 +83,16 @@ app.get('/api/cron/online-check', async (req, res) => {
     return res.status(401).json({ error: 'unauthorized' });
   }
   try {
-    const check = await runOnlineCheck();
+    const check = await asSystem(() => runOnlineCheck());
     if (!process.env.VERCEL || process.env.CLOUD_CAN_SCAN) {
-      try { await replayPendingOps(); } catch { /* next run */ }
-      try { await archiveEvents(); } catch { /* next run */ }
-      try { await sweepFaceVault(); } catch { /* next run */ }
+      try { await asSystem(() => replayPendingOps()); } catch { /* next run */ }
+      try { await asSystem(() => archiveEvents()); } catch { /* next run */ }
+      try { await asSystem(() => sweepFaceVault()); } catch { /* next run */ }
     }
-    try { await refreshSnapshots(10); } catch { /* next run */ }
-    try { await syncUsersTable(); } catch { /* next run */ }
-    try { await syncCardGrants(); } catch { /* next run */ } // grants mirror card placements
-    try { await closeCredentialGaps(30); } catch { /* next run */ } // vault -> machines, bounded
+    try { await asSystem(() => refreshSnapshots(10)); } catch { /* next run */ }
+    try { await asSystem(() => syncUsersTable()); } catch { /* next run */ }
+    try { await asSystem(() => syncCardGrants()); } catch { /* next run */ } // grants mirror card placements
+    try { await asSystem(() => closeCredentialGaps(30)); } catch { /* next run */ } // vault -> machines, bounded
     res.json({ ok: true, ...check });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e) });
@@ -138,6 +139,7 @@ app.get('/api/cron/probe-egress', async (req, res) => {
   }
 });
 app.use('/api', requireAuth);   // everything else needs a logged-in session
+app.use('/api', scopeMiddleware); // non-admin logins never see admin-only locations (access.js)
 app.use('/api/devices', devicesRouter);
 app.use('/api/cards', cardsRouter);
 app.use('/api/bookings-feed', bookingsRouter);
@@ -145,9 +147,24 @@ app.use('/api/bookings-feed', bookingsRouter);
 // --- Server-Sent Events (SSE) Live Activity Stream ---
 const sseClients = new Set();
 
-export function broadcastEvent(event) {
+// Device ids of admin-only locations, refreshed at most once a minute, so
+// live activity from those machines never reaches non-admin dashboards.
+let _hiddenIds = { at: 0, ids: new Set() };
+async function hiddenDeviceIds() {
+  if (Date.now() - _hiddenIds.at > 60000) {
+    try {
+      const rows = await asSystem(() => getAllDevices());
+      _hiddenIds = { at: Date.now(), ids: new Set(rows.filter((d) => ADMIN_ONLY_LOCATIONS.includes(Number(d.location_id))).map((d) => Number(d.id))) };
+    } catch { /* keep the previous set */ }
+  }
+  return _hiddenIds.ids;
+}
+
+export async function broadcastEvent(event) {
   const data = `data: ${JSON.stringify(event)}\n\n`;
+  const hidden = event?.device_id != null ? (await hiddenDeviceIds()).has(Number(event.device_id)) : false;
   for (const client of sseClients) {
+    if (hidden && client._restricted) continue;
     try {
       client.write(data);
     } catch {
@@ -157,7 +174,7 @@ export function broadcastEvent(event) {
 }
 
 setLogSyncSubscriber((entry) => {
-  broadcastEvent({ type: 'activity', ...entry });
+  broadcastEvent({ type: 'activity', ...entry }).catch(() => {});
 });
 
 // SSE live stream endpoint
@@ -168,6 +185,7 @@ app.get('/api/events/stream', (req, res) => {
   res.flushHeaders?.();
 
   res.write(`data: ${JSON.stringify({ type: 'connected', ts: new Date().toISOString() })}\n\n`);
+  res._restricted = isRestricted();
   sseClients.add(res);
 
   const heartbeat = setInterval(() => {
@@ -188,7 +206,7 @@ app.get('/api/events/stream', (req, res) => {
 // Push everything pending across all employees/devices.
 app.post('/api/sync', hardwareRateLimiter, async (req, res) => {
   try {
-    const summary = await syncAllPending();
+    const summary = await asSystem(() => syncAllPending());
     // Also reconcile credentials (fingerprints/cards/faces) across machines now.
     const credentials = await runCredentialSync();
     res.json({ ok: true, summary, credentials });
@@ -199,7 +217,7 @@ app.post('/api/sync', hardwareRateLimiter, async (req, res) => {
 
 // Force an expiry check now.
 app.post('/api/expiry-check', hardwareRateLimiter, async (req, res) => {
-  res.json(await runExpiryPass());
+  res.json(await asSystem(() => runExpiryPass()));
 });
 
 // Live machine reachability check, fired by the dashboard whenever someone is
@@ -218,7 +236,7 @@ app.post('/api/online-check', async (req, res) => {
       return res.json({ ok: true, skipped: true, changed: 0, blocked: isBlocked });
     }
     await sp('WN_HIK_Settings_Set', { key: 'online_check_at', value: String(now) });
-    const check = await runOnlineCheck();
+    const check = await asSystem(() => runOnlineCheck());
     // Machine-touching maintenance stays off the cloud (fleet sweeps trip the
     // office router's port-scan protection); the local/PK side handles it.
     const cloudPassive = process.env.VERCEL && !process.env.CLOUD_CAN_SCAN;
@@ -226,19 +244,19 @@ app.post('/api/online-check', async (req, res) => {
     // Replay is targeted (one queued op -> one machine already flagged online),
     // nothing like the fleet sweeps the router objects to — safe from the
     // cloud, and without it queued work waited for the local dev server.
-    try { replayed = (await replayPendingOps()).applied; } catch { /* retried next round */ }
+    try { replayed = (await asSystem(() => replayPendingOps())).applied; } catch { /* retried next round */ }
     try {
       const lastB = await sp('WN_HIK_Settings_Get', { key: 'backup_ran_at' });
       if (!(Number(lastB[0]?.value) > Date.now() - 300000)) {
         await sp('WN_HIK_Settings_Set', { key: 'backup_ran_at', value: String(Date.now()) });
         if (!cloudPassive) {
-          await archiveEvents().catch(() => {});
-          await sweepFaceVault().catch(() => {});
+          await asSystem(() => archiveEvents()).catch(() => {});
+          await asSystem(() => sweepFaceVault()).catch(() => {});
         }
-        if (!cloudPassive) await refreshSnapshots(4).catch(() => {}); // oldest machine snapshots first
-        await syncUsersTable().catch(() => {}); // snapshot-based — safe anywhere
-        await syncCardGrants().catch(() => {}); // grants mirror card placements — DB-only
-        if (!cloudPassive) await closeCredentialGaps().catch(() => {}); // vault -> machines, bounded
+        if (!cloudPassive) await asSystem(() => refreshSnapshots(4)).catch(() => {}); // oldest machine snapshots first
+        await asSystem(() => syncUsersTable()).catch(() => {}); // snapshot-based — safe anywhere
+        await asSystem(() => syncCardGrants()).catch(() => {}); // grants mirror card placements — DB-only
+        if (!cloudPassive) await asSystem(() => closeCredentialGaps()).catch(() => {}); // vault -> machines, bounded
       }
     } catch { /* next visit picks it up */ }
     res.json({ ok: true, ...check, replayed });
@@ -250,7 +268,7 @@ app.post('/api/online-check', async (req, res) => {
 // Recent activity log.
 app.get('/api/logs', async (req, res) => {
   try {
-    res.json(await sp('WN_HIK_Activity_Recent', { limit: 200 }));
+    res.json(await dropHiddenRows(await sp('WN_HIK_Activity_Recent', { limit: 200 })));
   } catch (e) {
     res.status(500).json({ error: String(e.message || e) });
   }
@@ -272,21 +290,23 @@ app.get('/api/events', async (req, res) => {
     const lastA = await sp('WN_HIK_Settings_Get', { key: 'events_archived_at' });
     if (!(Number(lastA[0]?.value) > Date.now() - 120000)) {
       await sp('WN_HIK_Settings_Set', { key: 'events_archived_at', value: String(Date.now()) });
-      archiveEvents().catch(() => {}); // background — this page load returns now
+      asSystem(() => archiveEvents()).catch(() => {}); // background — this page load returns now
     }
   } catch { /* refresh is best-effort */ }
   try {
     let dbEvents = await getRows(
       `SELECT TOP (${limit}) device_id, device_name AS device, employee_no AS employeeNoString, name, card_no AS cardNo, access_event, access_event_details, access_event AS minor, machine_event_no AS serialNo, event_time AS time
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
+       WHERE 1=1${hiddenDevSql('device_id')}
        ORDER BY id DESC`
     );
     if (!dbEvents?.length) {
       // first run ever — fill the archive synchronously once
-      await archiveEvents().catch(() => {});
+      await asSystem(() => archiveEvents()).catch(() => {});
       dbEvents = await getRows(
         `SELECT TOP (${limit}) device_id, device_name AS device, employee_no AS employeeNoString, name, card_no AS cardNo, access_event, access_event_details, access_event AS minor, machine_event_no AS serialNo, event_time AS time
          FROM dbo.WN_HIK_Events WITH (NOLOCK)
+         WHERE 1=1${hiddenDevSql('device_id')}
          ORDER BY id DESC`
       );
     }
@@ -543,7 +563,7 @@ app.post('/api/consistency/fix', hardwareRateLimiter, async (req, res) => {
 app.post('/api/consistency/sync-all', hardwareRateLimiter, async (req, res) => {
   try {
     // 1. Sync any pending access grants / person profiles in DB to their machines
-    const pending = await syncAllPending().catch(() => []);
+    const pending = await asSystem(() => syncAllPending()).catch(() => []);
     // 2. Full fleet credential harmonization across all online machines
     const credResult = await runCredentialSync();
     // 3. Push any vaulted templates (face/fingerprint) to machines lacking them
@@ -767,7 +787,7 @@ app.get('/api/expiring', async (req, res) => {
        JOIN dbo.WN_HIK_AccessGrants g ON g.employee_id = e.id
        JOIN dbo.WN_HIK_Devices d ON d.id = g.device_id
        WHERE e.valid_end IS NOT NULL
-         AND e.valid_end <= DATEADD(day, ?, SYSDATETIME())
+         AND e.valid_end <= DATEADD(day, ?, SYSDATETIME())${hiddenDevSql('g.device_id')}
        ORDER BY e.valid_end ASC`,
       [horizonDays]
     );
@@ -860,8 +880,8 @@ app.get('/api/stats', async (req, res) => {
     } catch {}
 
     const [devsCount, onlineDevsCount, activeEmpsCount, expiredEmpsCount, cardsCount, pendingSyncCount] = await Promise.all([
-      getRow('SELECT COUNT(*) AS n FROM dbo.WN_HIK_Devices').catch(() => ({ n: 0 })),
-      getRow('SELECT COUNT(*) AS n FROM dbo.WN_HIK_Devices WHERE online = 1').catch(() => ({ n: 0 })),
+      getRow(`SELECT COUNT(*) AS n FROM dbo.WN_HIK_Devices dv WHERE 1=1${hiddenDevSql('dv.Id')}`).catch(() => ({ n: 0 })),
+      getRow(`SELECT COUNT(*) AS n FROM dbo.WN_HIK_Devices dv WHERE dv.online = 1${hiddenDevSql('dv.Id')}`).catch(() => ({ n: 0 })),
       getRow("SELECT COUNT(*) AS n FROM dbo.WN_HIK_Employees WHERE status = 'active' OR status IS NULL").catch(() => ({ n: 0 })),
       getRow("SELECT COUNT(*) AS n FROM dbo.WN_HIK_Employees WHERE status = 'expired'").catch(() => ({ n: 0 })),
       getRow("SELECT COUNT(*) AS n FROM dbo.WN_HIK_Cards").catch(async () => {
@@ -881,8 +901,9 @@ app.get('/api/stats', async (req, res) => {
       isBlocked = Number(b[0]?.value) > Date.now() - 600000;
     } catch { /* ignore */ }
 
-    const devices = Number(base.devices ?? devsCount?.n ?? 0);
-    const devicesOnline = isBlocked ? 0 : Number(base.devicesonline ?? onlineDevsCount?.n ?? 0);
+    // Non-admin logins count only the machines they can see (access.js).
+    const devices = Number((isRestricted() ? null : base.devices) ?? devsCount?.n ?? 0);
+    const devicesOnline = isBlocked ? 0 : Number((isRestricted() ? null : base.devicesonline) ?? onlineDevsCount?.n ?? 0);
     const active = Number(base.active ?? activeEmpsCount?.n ?? 0);
     const expired = Number(base.expired ?? expiredEmpsCount?.n ?? 0);
     const cards = Number(base.cards ?? cardsCount?.n ?? 0);
@@ -896,10 +917,10 @@ app.get('/api/stats', async (req, res) => {
     const [todayRow, yestRow, uniqueTodayRow, lastEventRow] = await Promise.all([
       getRow('SELECT COUNT(*) AS n FROM dbo.WN_HIK_SyncLog WHERE CAST([Timestamp] AS DATE) = ?', [todayStr]).catch(() => ({ n: 0 })),
       getRow('SELECT COUNT(*) AS n FROM dbo.WN_HIK_SyncLog WHERE CAST([Timestamp] AS DATE) = ?', [yestStr]).catch(() => ({ n: 0 })),
-      getRow("SELECT COUNT(DISTINCT employee_no) AS n FROM dbo.WN_HIK_Events WITH (NOLOCK) WHERE event_time >= CAST(GETDATE() AS DATE) AND employee_no IS NOT NULL").catch(async () => {
+      getRow(`SELECT COUNT(DISTINCT employee_no) AS n FROM dbo.WN_HIK_Events WITH (NOLOCK) WHERE event_time >= CAST(GETDATE() AS DATE) AND employee_no IS NOT NULL${hiddenDevSql('device_id')}`).catch(async () => {
         return getRow("SELECT COUNT(DISTINCT Employee_id) AS n FROM dbo.WN_HIK_SyncLog WITH (NOLOCK) WHERE CAST([Timestamp] AS DATE) = ? AND Employee_id IS NOT NULL", [todayStr]).catch(() => ({ n: 0 }));
       }),
-      getRow("SELECT TOP 1 employee_no, name, device_name, event_time, card_no, access_event, access_event_details, access_event AS minor FROM dbo.WN_HIK_Events WITH (NOLOCK) WHERE name IS NOT NULL AND name <> '' AND event_time >= CAST(GETDATE() AS DATE) ORDER BY event_time DESC").catch(() => null),
+      getRow(`SELECT TOP 1 employee_no, name, device_name, event_time, card_no, access_event, access_event_details, access_event AS minor FROM dbo.WN_HIK_Events WITH (NOLOCK) WHERE name IS NOT NULL AND name <> '' AND event_time >= CAST(GETDATE() AS DATE)${hiddenDevSql('device_id')} ORDER BY event_time DESC`).catch(() => null),
     ]);
 
     const todayScans = todayRow?.n || 0;
@@ -973,6 +994,7 @@ app.get('/api/audit-logs', async (req, res) => {
         ).catch(() => []);
       }
     }
+    logs = await dropHiddenRows(logs);
     const parsed = logs.map((l) => {
       let info = {};
       try { info = JSON.parse(l.detail || '{}'); } catch { info = l.detail || ''; }
@@ -1006,7 +1028,7 @@ app.get('/api/analytics', async (req, res) => {
       if (!(Number(last[0]?.value) > Date.now() - 60000)) {
         await sp('WN_HIK_Settings_Set', { key: 'events_archived_at', value: String(Date.now()) });
         // Fire-and-forget in background, never block client HTTP response
-        archiveEvents().catch(() => {});
+        asSystem(() => archiveEvents()).catch(() => {});
       }
     } catch { /* archive refresh is best-effort */ }
 
@@ -1029,14 +1051,14 @@ app.get('/api/analytics', async (req, res) => {
       getRows(
         `SELECT DATEPART(hour, event_time) AS hr, COUNT(*) AS cnt
          FROM dbo.WN_HIK_Events WITH (NOLOCK)
-         WHERE event_time BETWEEN ? AND ?
+         WHERE event_time BETWEEN ? AND ?${hiddenDevSql('device_id')}
          GROUP BY DATEPART(hour, event_time)`,
         [`${from}T00:00:00`, `${to}T23:59:59`]
       ).catch(() => []),
       getRows(
         `SELECT device_name AS name, COUNT(*) AS count
          FROM dbo.WN_HIK_Events WITH (NOLOCK)
-         WHERE event_time BETWEEN ? AND ? AND device_name IS NOT NULL
+         WHERE event_time BETWEEN ? AND ? AND device_name IS NOT NULL${hiddenDevSql('device_id')}
          GROUP BY device_name
          ORDER BY count DESC`,
         [`${from}T00:00:00`, `${to}T23:59:59`]
@@ -1044,7 +1066,7 @@ app.get('/api/analytics', async (req, res) => {
       getRows(
         `SELECT TOP 10 employee_no, name, COUNT(*) AS count
          FROM dbo.WN_HIK_Events WITH (NOLOCK)
-         WHERE event_time BETWEEN ? AND ? AND (employee_no IS NOT NULL OR name IS NOT NULL)
+         WHERE event_time BETWEEN ? AND ? AND (employee_no IS NOT NULL OR name IS NOT NULL)${hiddenDevSql('device_id')}
          GROUP BY employee_no, name
          ORDER BY count DESC`,
         [`${from}T00:00:00`, `${to}T23:59:59`]
@@ -1052,7 +1074,7 @@ app.get('/api/analytics', async (req, res) => {
       getRow(
         `SELECT COUNT(*) AS total
          FROM dbo.WN_HIK_Events WITH (NOLOCK)
-         WHERE event_time BETWEEN ? AND ?`,
+         WHERE event_time BETWEEN ? AND ?${hiddenDevSql('device_id')}`,
         [`${from}T00:00:00`, `${to}T23:59:59`]
       ).catch(() => ({ total: 0 })),
       getAllDevices(),
@@ -1142,7 +1164,7 @@ app.get('/api/analytics/hourly-details', async (req, res) => {
         const lastA = await sp('WN_HIK_Settings_Get', { key: 'events_archived_at' });
         if (!(Number(lastA[0]?.value) > Date.now() - 60000)) {
           await sp('WN_HIK_Settings_Set', { key: 'events_archived_at', value: String(Date.now()) });
-          archiveEvents().catch(() => {});
+          asSystem(() => archiveEvents()).catch(() => {});
         }
       } catch { }
     }
@@ -1162,7 +1184,7 @@ app.get('/api/analytics/hourly-details', async (req, res) => {
          e.event_time AS time
        FROM dbo.WN_HIK_Events e WITH (NOLOCK)
        LEFT JOIN dbo.WN_HIK_Employees emp WITH (NOLOCK) ON emp.employee_no = e.employee_no
-       WHERE e.event_time BETWEEN ? AND ?
+       WHERE e.event_time BETWEEN ? AND ?${hiddenDevSql('e.device_id')}
        ORDER BY e.event_time DESC`,
       [startStr, endStr]
     ).catch(() => []);
@@ -1252,7 +1274,7 @@ app.get('/api/statement', async (req, res) => {
               MAX(e.event_time) AS last_seen,
               COUNT(*) AS scans
        FROM dbo.WN_HIK_Events e WITH (NOLOCK)
-       WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?
+       WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?${hiddenDevSql('e.device_id')}
          AND e.access_event NOT IN (9, 23, 24, 39, 76, 112)
        GROUP BY CONVERT(varchar(10), e.event_time, 126)
        ORDER BY day`,
@@ -1262,7 +1284,7 @@ app.get('/api/statement', async (req, res) => {
     const devRows = await getRows(
       `SELECT CONVERT(varchar(10), e.event_time, 126) AS day, e.device_name, COUNT(*) AS n
        FROM dbo.WN_HIK_Events e WITH (NOLOCK)
-       WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?
+       WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?${hiddenDevSql('e.device_id')}
          AND e.access_event NOT IN (9, 23, 24, 39, 76, 112)
        GROUP BY CONVERT(varchar(10), e.event_time, 126), e.device_name`,
       [emp, from, to]
@@ -1278,7 +1300,7 @@ app.get('/api/statement', async (req, res) => {
               CONVERT(varchar(8), e.event_time, 108) AS time,
               e.device_name, e.access_event_details AS label, e.access_event AS code
        FROM dbo.WN_HIK_Events e WITH (NOLOCK)
-       WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?
+       WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?${hiddenDevSql('e.device_id')}
          AND e.access_event NOT IN (9, 23, 24, 39, 76, 112)
        ORDER BY e.event_time`,
       [emp, from, to]
@@ -1376,7 +1398,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
          FROM dbo.WN_HIK_Events e WITH (NOLOCK)
          JOIN dbo.WN_HIK_Devices d WITH (NOLOCK) ON d.id = e.device_id OR d.Device_Name = e.device_name
          LEFT JOIN dbo.WN_HIK_Groups gg ON gg.Id = d.Group_id
-         WHERE ${eventWhere}`,
+         WHERE ${eventWhere}${hiddenDevSql('e.device_id')}`,
         userParams
       ).catch(() => []);
       if (activeDevs.length > 0) {
@@ -1388,7 +1410,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
     const doorBreakdown = await getRows(
       `SELECT device_name AS name, COUNT(*) AS count
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
-       WHERE ${userWhere}
+       WHERE ${userWhere}${hiddenDevSql('device_id')}
          AND event_time BETWEEN ? AND ?
        GROUP BY device_name
        ORDER BY count DESC`,
@@ -1399,7 +1421,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
     const hourlyRows = await getRows(
       `SELECT DATEPART(hour, event_time) AS hr, COUNT(*) AS count
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
-       WHERE ${userWhere}
+       WHERE ${userWhere}${hiddenDevSql('device_id')}
          AND event_time BETWEEN ? AND ?
        GROUP BY DATEPART(hour, event_time)`,
       [...userParams, `${from}T00:00:00`, `${to}T23:59:59`]
@@ -1424,7 +1446,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
     const metaRow = await getRow(
       `SELECT COUNT(*) AS total, MIN(event_time) AS first_scan, MAX(event_time) AS last_scan
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
-       WHERE ${userWhere}
+       WHERE ${userWhere}${hiddenDevSql('device_id')}
          AND event_time BETWEEN ? AND ?`,
       [...userParams, `${from}T00:00:00`, `${to}T23:59:59`]
     ).catch(() => ({ total: 0, first_scan: null, last_scan: null }));
@@ -1433,7 +1455,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
     let recentEvents = await getRows(
       `SELECT TOP 30 id, device_name, event_time, card_no, access_event, access_event_details, access_event AS minor
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
-       WHERE ${userWhere}
+       WHERE ${userWhere}${hiddenDevSql('device_id')}
          AND event_time BETWEEN ? AND ?
        ORDER BY event_time DESC`,
       [...userParams, `${from}T00:00:00`, `${to}T23:59:59`]
@@ -1444,7 +1466,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
       recentEvents = await getRows(
         `SELECT TOP 20 id, device_name, event_time, card_no, access_event, access_event_details, access_event AS minor
          FROM dbo.WN_HIK_Events WITH (NOLOCK)
-         WHERE ${userWhere}
+         WHERE ${userWhere}${hiddenDevSql('device_id')}
          ORDER BY event_time DESC`,
         userParams
       ).catch(() => []);
@@ -1455,7 +1477,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
     const allTimeRow = await getRow(
       `SELECT COUNT(*) AS total
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
-       WHERE ${userWhere}`,
+       WHERE ${userWhere}${hiddenDevSql('device_id')}`,
       userParams
     ).catch(() => ({ total: 0 }));
 

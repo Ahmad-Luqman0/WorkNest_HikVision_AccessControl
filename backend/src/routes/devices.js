@@ -4,6 +4,7 @@ import * as isapi from '../isapi.js';
 import { getRoster, getCardTable, invalidateRoster } from '../machineCache.js';
 import { duplicateMessage, holderName } from '../duplicates.js';
 import { syncCredentialGroup } from '../scheduler.js';
+import { asSystem } from '../access.js';
 
 export const devicesRouter = Router();
 
@@ -115,6 +116,7 @@ devicesRouter.post('/', async (req, res) => {
     });
     const id = Number(rows[0]?.id);
     if (req.body?.code) await run('UPDATE dbo.WN_HIK_Devices SET code=? WHERE id=?', [String(req.body.code).trim(), id]);
+    if (Number.isInteger(Number(req.body?.location_id)) && Number(req.body.location_id) > 0) await run('UPDATE dbo.WN_HIK_Devices SET LocationId=? WHERE id=?', [Number(req.body.location_id), id]);
     logSync(null, id, 'add-machine', true, { name: String(name).trim(), host: String(host).trim(), port });
     res.json({ ok: true, id });
   } catch (e) {
@@ -130,7 +132,7 @@ devicesRouter.put('/:id', async (req, res) => {
   if (!dev) return res.status(404).json({ error: 'not found' });
   // API keeps accepting the historical field names; 'name' and 'grp' map to
   // the renamed/normalized storage (Device_Name, Group_id via WN_HIK_Groups).
-  const colOf = { name: 'Device_Name', host: 'Host', host2: 'Host2', port: 'Port', use_https: 'Use_https', username: 'Username', password: 'Password', location: 'Location', code: 'Code' };
+  const colOf = { name: 'Device_Name', host: 'Host', host2: 'Host2', port: 'Port', use_https: 'Use_https', username: 'Username', password: 'Password', location: 'Location', code: 'Code', location_id: 'LocationId' };
   const updates = [];
   const vals = [];
   for (const [f, col] of Object.entries(colOf)) {
@@ -356,9 +358,9 @@ devicesRouter.get('/:id/users', async (req, res) => {
 // Next employee # free across every reachable machine and the dashboard DB.
 // Member numbers stay below 9000 — that range belongs to visitors/day passes.
 async function nextFreeEmployeeNo() {
-  const taken = new Set();
+  const taken = new Set(); // numbers are global across ALL sites — read every machine (system scope)
   let maxNo = 0;
-  const rosters = await Promise.all((await getAllDevices()).map((dev) => getRoster(dev).catch(() => null)));
+  const rosters = await asSystem(async () => Promise.all((await getAllDevices()).map((dev) => getRoster(dev).catch(() => null))));
   for (const existing of rosters) {
     if (!existing) continue;
     for (const u of existing) {

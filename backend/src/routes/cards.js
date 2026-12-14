@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { getRow, getRows, run, sp, getAllDevices, logSync } from '../db.js';
+import { hiddenDevSql } from '../access.js';
 import { syncEmployee } from '../sync.js';
 import * as isapi from '../isapi.js';
 import { getRoster, getCardTable } from '../machineCache.js';
@@ -22,7 +23,7 @@ async function withGrants(row) {
   const grants = await getRows(
     `SELECT g.device_id, g.sync_state, g.last_error, d.Device_Name AS device_name
      FROM dbo.WN_HIK_AccessGrants g JOIN dbo.WN_HIK_Devices d ON d.id = g.device_id
-     WHERE g.employee_id = ?`,
+     WHERE g.employee_id = ?${hiddenDevSql('g.device_id')}`,
     [row.id]
   );
   return { ...row, grants };
@@ -57,7 +58,7 @@ cardsRouter.get('/', async (req, res) => {
          FROM dbo.WN_HIK_Employees e
          JOIN dbo.WN_HIK_AccessGrants g ON g.employee_id = e.id
          JOIN dbo.WN_HIK_Devices d ON d.id = g.device_id
-         WHERE e.card_no IS NOT NULL AND (e.kind != 'card' OR e.kind IS NULL) AND g.sync_state != 'removing'`
+         WHERE e.card_no IS NOT NULL AND (e.kind != 'card' OR e.kind IS NULL) AND g.sync_state != 'removing'${hiddenDevSql('g.device_id')}`
       );
       for (const h of holderRows) {
         const no = String(h.cardNo);

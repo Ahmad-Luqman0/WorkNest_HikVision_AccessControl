@@ -1652,6 +1652,38 @@ let _userTagFilter = 'all'; // selected tag filter on the Users page
 let _cmdCachedDevs = [];
 let _deviceFilter = 'all';
 let _deviceSearch = '';
+
+// Admin-only location filter (Machines + Users pages). Non-admin logins only
+// ever receive one site's machines from the server, so they never see it.
+let _locFilter = (() => { try { return localStorage.getItem('wn_loc_filter') || 'all'; } catch { return 'all'; } })();
+function siteLocations(devs) {
+  const m = new Map();
+  for (const d of devs || []) if (d.location_id != null) m.set(String(d.location_id), d.location_name || `Location ${d.location_id}`);
+  return [...m.entries()].map(([id, name]) => ({ id, name }));
+}
+function applyLocFilter(devs) {
+  if (dashRole !== 'admin' || _locFilter === 'all') return devs;
+  const locs = siteLocations(devs);
+  if (!locs.some((l) => l.id === _locFilter)) { _locFilter = 'all'; return devs; }
+  return devs.filter((d) => String(d.location_id) === _locFilter);
+}
+// Dropdown markup; '' when not admin or only one site exists.
+function locFilterHtml(devs) {
+  const locs = siteLocations(devs);
+  if (dashRole !== 'admin' || locs.length < 2) return '';
+  return `<label class="hint" for="locFilter" style="font-size:12px;margin-right:6px;">Location</label>
+    <select id="locFilter" style="padding:6px 10px;font-size:12.5px;margin-right:8px;">
+      <option value="all" ${_locFilter === 'all' ? 'selected' : ''}>All locations</option>
+      ${locs.map((l) => `<option value="${esc(l.id)}" ${l.id === _locFilter ? 'selected' : ''}>${esc(l.name)} (${devs.filter((d) => String(d.location_id) === l.id).length})</option>`).join('')}
+    </select>`;
+}
+function wireLocFilter(onChange) {
+  $('#locFilter')?.addEventListener('change', (e) => {
+    _locFilter = e.target.value;
+    try { localStorage.setItem('wn_loc_filter', _locFilter); } catch {}
+    onChange();
+  });
+}
 let _bookingsViewMode = localStorage.getItem('wn_bookings_view_mode') || 'gantt';
 document.querySelectorAll('nav a').forEach((a) =>
   a.addEventListener('click', () => go(a.dataset.view))
@@ -2322,7 +2354,7 @@ function quickUnlockModal(devs) {
     });
     if (!ok) return;
     toast('Unlocking all doors…');
-    const r = await api.post('/devices/door', { cmd: 'open' });
+    const r = await api.post('/devices/door', { cmd: 'open', device_ids: list.map((d) => d.id) });
     const failed = (r.results || []).filter((x) => !x.ok);
     toast(failed.length ? `Unlocked ${r.okCount}/${r.total}` : `Unlocked all ${r.okCount}`, failed.length ? 'err' : 'ok');
   });
@@ -2393,7 +2425,7 @@ function wireDashActions(devs) {
       });
       if (!ok) return;
       toast('Unlocking all doors…');
-      const r = await api.post('/devices/door', { cmd: 'open' });
+      const r = await api.post('/devices/door', { cmd: 'open', device_ids: list.map((d) => d.id) });
       const failed = (r.results || []).filter((x) => !x.ok);
       toast(failed.length ? `Unlocked ${r.okCount}/${r.total}` : `Unlocked all ${r.okCount}`, failed.length ? 'err' : 'ok');
     };
@@ -2424,14 +2456,17 @@ async function devices() {
   if (!content.querySelector('table') && !content.querySelector('.devices-kpi-grid')) {
     content.innerHTML = skeletonTable(['Name', 'Address', 'Model', 'Status', ''], 4);
   }
-  const list = await api.get('/devices');
-  if (Array.isArray(list)) _cmdCachedDevs = list;
+  const listAll = await api.get('/devices');
+  if (Array.isArray(listAll)) _cmdCachedDevs = listAll;
   if (current !== 'devices') return; // view changed while loading
+  const list = Array.isArray(listAll) ? applyLocFilter(listAll) : listAll;
 
   $('#viewActions').innerHTML =
+    locFilterHtml(listAll) +
     (dashRole === 'admin' ? '<button class="btn" id="addMachine">+ Add machine</button>' : '') +
     (list.length ? '<button class="btn" id="testAllMachines">Test all machines</button><button class="btn" id="syncTimeAll">Sync time</button><button class="btn primary" id="unlockAll">Unlock all doors</button>' : '');
-  $('#addMachine')?.addEventListener('click', () => deviceModal(null, list));
+  wireLocFilter(() => { content.innerHTML = ''; devices(); });
+  $('#addMachine')?.addEventListener('click', () => deviceModal(null, listAll));
   const testAllBtn = $('#testAllMachines');
   if (testAllBtn) testAllBtn.addEventListener('click', async () => {
     if (!list.length) return;
@@ -2499,7 +2534,7 @@ async function devices() {
     });
     if (!ok) return;
     toast('Unlocking all doors…');
-    const r = await api.post('/devices/door', { cmd: 'open' });
+    const r = await api.post('/devices/door', { cmd: 'open', device_ids: list.map((d) => d.id) });
     const failed = (r.results || []).filter((x) => !x.ok);
     toast(
       failed.length ? `Unlocked ${r.okCount}/${r.total} — failed: ${failed.map((f) => f.device).join(', ')}` : `Unlocked all ${r.okCount} door${r.okCount === 1 ? '' : 's'}`,
@@ -2873,6 +2908,8 @@ function copyUserModal(srcDev, employeeNo, name, devs, users) {
 
 function deviceModal(d = null, all = []) {
   const groups = [...new Set(all.map((x) => String(x.grp || '').trim()).filter(Boolean))].sort();
+  const sites = siteLocations(_cmdCachedDevs?.length ? _cmdCachedDevs : all);
+  const siteNow = d?.location_id != null ? String(d.location_id) : (_locFilter !== 'all' ? _locFilter : (sites[0]?.id || ''));
   openModal(`
     <h2>${d ? 'Edit machine' : 'Add machine'}</h2>
     <div class="form-section first">
@@ -2881,6 +2918,11 @@ function deviceModal(d = null, all = []) {
         <div class="field"><label for="d_name">Name</label><input id="d_name" value="${esc(d?.name || '')}" placeholder="Front door machine"></div>
         <div class="field"><label for="d_loc">Location</label><input id="d_loc" value="${esc(d?.location || '')}" placeholder="Reception"></div>
       </div>
+      ${sites.length ? `<div class="field">
+        <label for="d_site">Site</label>
+        <select id="d_site">${sites.map((l) => `<option value="${esc(l.id)}" ${l.id === siteNow ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select>
+        <div class="field-help">Machines at admin-only sites are hidden from non-admin logins.</div>
+      </div>` : ''}
       <div class="two-col">
         <div class="field">
           <label for="d_code">Room code</label>
@@ -2937,6 +2979,7 @@ function deviceModal(d = null, all = []) {
       grp: grpSel === '__new' ? ($('#d_grp_new').value.trim() || null) : (grpSel || null),
       code: $('#d_code').value.trim() || null,
     };
+    if ($('#d_site')) body.location_id = Number($('#d_site').value);
     const pass = $('#d_pass').value;
     if (pass) body.password = pass;
     if (!body.name || !body.host || !body.username || (!d && !pass)) { toast('Fill name, host, user, password', 'err'); return; }
@@ -2963,9 +3006,11 @@ async function users() {
       </div>
       <div id="u_table">${skeletonTable(['Emp #', 'Name', 'Room', 'Role', 'Machines', 'Valid until', 'Credentials', ''], 6)}</div>`;
   }
-  const devs = await api.get('/devices');
+  const devsAll = await api.get('/devices');
   if (current !== 'users') return; // view changed while loading
-  $('#viewActions').innerHTML = '';
+  const devs = Array.isArray(devsAll) ? applyLocFilter(devsAll) : devsAll;
+  $('#viewActions').innerHTML = Array.isArray(devsAll) ? locFilterHtml(devsAll) : '';
+  wireLocFilter(() => { content.innerHTML = ''; users(); });
   content.innerHTML = '';
   if (!devs.length) { content.appendChild(el('<div class="empty">No machines yet. Provision a machine in the database first.</div>')); return; }
   if (_usersDevId !== 'all' && !devs.find((d) => d.id == _usersDevId)) _usersDevId = 'all';
