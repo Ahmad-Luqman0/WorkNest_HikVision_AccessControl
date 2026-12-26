@@ -3,7 +3,8 @@
 // Accounts live in dbo.WN_HIK_DashboardUsers (WN_HIK_DashUser_* procs) with a
 // role of 'admin' or 'user':
 //   admin — full dashboard + manage login accounts
-//   user  — full dashboard, may only change their own password
+//   user  — dashboard for the machines of their assigned location only
+//           (LocationId, see access.js); may only change their own password
 //
 // Sessions are stateless signed cookies (payload: username, role, expiry) so
 // they work on a long-running server and on serverless (Vercel) alike. The
@@ -13,7 +14,8 @@
 // admin override (e.g. reset access from Vercel settings).
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { sp, logAudit, initDb } from './db.js';
+import { sp, run, getRow, getRows, logAudit, initDb } from './db.js';
+import { forgetAccountScope } from './access.js';
 
 const COOKIE = 'wn_auth';
 const SESSION_DAYS = 7;
@@ -210,7 +212,12 @@ authRouter.post('/logout', async (req, res) => {
 
 authRouter.get('/me', async (req, res) => {
   const auth = await sessionOf(req);
-  res.json(auth ? { ok: true, username: auth.username, role: auth.role } : { ok: false });
+  if (!auth) return res.json({ ok: false });
+  let loc = null;
+  if (auth.role !== 'admin') {
+    loc = await getRow('SELECT l.Id AS id, l.Name AS name FROM dbo.WN_HIK_DashboardUsers u JOIN dbo.WN_Locations l ON l.Id = u.LocationId WHERE u.Username = ?', [auth.username]).catch(() => null);
+  }
+  res.json({ ok: true, username: auth.username, role: auth.role, location: loc || null });
 });
 
 // Change a password. Regular users may only change their OWN password (current
@@ -255,10 +262,25 @@ async function requireAdmin(req, res) {
   return auth;
 }
 
+// Validates a location id from a request; returns { id } or { error }.
+async function parseLocation(value) {
+  const id = Number(value);
+  if (!Number.isInteger(id) || id <= 0) return { error: 'Pick the location this user works at' };
+  const row = await getRow('SELECT Id FROM dbo.WN_Locations WHERE Id = ?', [id]);
+  return row ? { id } : { error: 'That location does not exist' };
+}
+
 authRouter.get('/users', async (req, res) => {
   if (!(await requireAdmin(req, res))) return;
   try {
-    res.json({ ok: true, users: await sp('WN_HIK_DashUser_List') });
+    const [users, assigned, locations] = await Promise.all([
+      sp('WN_HIK_DashUser_List'),
+      getRows('SELECT Id AS id, LocationId AS location_id FROM dbo.WN_HIK_DashboardUsers'),
+      getRows('SELECT Id AS id, Name AS name FROM dbo.WN_Locations ORDER BY Id'),
+    ]);
+    const locOf = new Map(assigned.map((r) => [r.id, r.location_id]));
+    const nameOf = new Map(locations.map((l) => [l.id, l.name]));
+    res.json({ ok: true, locations, users: users.map((u) => ({ ...u, location_id: locOf.get(u.id) ?? null, location_name: nameOf.get(locOf.get(u.id)) || null })) });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e) });
   }
@@ -274,14 +296,44 @@ authRouter.post('/users', async (req, res) => {
   if (!username) return res.status(400).json({ ok: false, error: 'Username required' });
   if (password.length < 6) return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters' });
   try {
+    let locationId = null; // admins work at every location
+    if (role !== 'admin') {
+      const loc = await parseLocation(req.body?.location_id);
+      if (loc.error) return res.status(400).json({ ok: false, error: loc.error });
+      locationId = loc.id;
+    }
     if (await getDashUser(username)) {
       return res.status(409).json({ ok: false, error: `User "${username}" already exists` });
     }
     const actor = await getDashUser(auth.username).catch(() => null);
     await sp('WN_HIK_DashUser_Upsert', { username, password_hash: hashPassword(password), role,
       name, display_password: password, actor_id: actor?.id ?? null });
-    logAudit(auth.username, 'CREATE_DASH_USER', username, getClientIp(req), `Created dashboard account (${role})`);
+    if (locationId) await run('UPDATE dbo.WN_HIK_DashboardUsers SET LocationId = ? WHERE Username = ?', [locationId, username]);
+    forgetAccountScope(username);
+    logAudit(auth.username, 'CREATE_DASH_USER', username, getClientIp(req), `Created dashboard account (${role}${locationId ? `, location ${locationId}` : ''})`);
     res.json({ ok: true, username, role });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
+// Assign the location a non-admin account works at. Applies to sessions that
+// are already signed in as well (access.js re-reads it within seconds).
+authRouter.post('/users/:username/location', async (req, res) => {
+  const auth = await requireAdmin(req, res);
+  if (!auth) return;
+  const username = String(req.params.username);
+  try {
+    const user = await getDashUser(username);
+    if (!user) return res.status(404).json({ ok: false, error: `No account "${username}"` });
+    if (user.role === 'admin') return res.status(400).json({ ok: false, error: 'Admin accounts work at every location' });
+    const loc = await parseLocation(req.body?.location_id);
+    if (loc.error) return res.status(400).json({ ok: false, error: loc.error });
+    const actor = await getDashUser(auth.username).catch(() => null);
+    await run('UPDATE dbo.WN_HIK_DashboardUsers SET LocationId = ?, Updated_by = COALESCE(?, Updated_by), Updated_at = SYSDATETIME() WHERE Username = ?', [loc.id, actor?.id ?? null, username]);
+    forgetAccountScope(username);
+    logAudit(auth.username, 'SET_DASH_USER_LOCATION', username, getClientIp(req), `Location set to ${loc.id}`);
+    res.json({ ok: true, location_id: loc.id });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e) });
   }
@@ -300,6 +352,7 @@ authRouter.post('/users/:username/status', async (req, res) => {
     if (!(await getDashUser(username))) return res.status(404).json({ ok: false, error: `No account "${username}"` });
     const actor = await getDashUser(auth.username).catch(() => null);
     await sp('WN_HIK_DashUser_SetStatus', { username, status, actor_id: actor?.id ?? null });
+    forgetAccountScope(username);
     logAudit(auth.username, status ? 'ENABLE_DASH_USER' : 'DISABLE_DASH_USER', username, getClientIp(req), `Account ${status ? 'enabled' : 'disabled'}`);
     res.json({ ok: true, status });
   } catch (e) {
@@ -316,6 +369,7 @@ authRouter.delete('/users/:username', async (req, res) => {
   }
   try {
     await sp('WN_HIK_DashUser_Delete', { username });
+    forgetAccountScope(username);
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e.message || e) });

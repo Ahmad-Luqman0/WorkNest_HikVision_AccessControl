@@ -60,6 +60,7 @@ export async function initDb() {
       await ensureFaceVault();
       await ensureUsersTable();
       await ensureTags();
+      await ensureDashUserLocation();
       await migrateFromSqliteIfEmpty();
       return pool;
     } catch (err) {
@@ -261,6 +262,17 @@ async function ensureUsersTable() {
   }
 }
 
+// The location a non-admin dashboard login works for (see access.js).
+async function ensureDashUserLocation() {
+  try {
+    await run(`IF COL_LENGTH('dbo.WN_HIK_DashboardUsers','LocationId') IS NULL
+      ALTER TABLE dbo.WN_HIK_DashboardUsers ADD LocationId INT NULL
+        CONSTRAINT FK_WN_HIK_DashboardUsers_Location REFERENCES dbo.WN_Locations (Id)`);
+  } catch (e) {
+    console.error('[db] ensureDashUserLocation:', e.message);
+  }
+}
+
 // Managed list of job tags (Office Boy, Janitor, Admin…) applied to members.
 async function ensureTags() {
   try {
@@ -423,7 +435,7 @@ const DEVICE_SELECT = `SELECT d.Id AS id, d.Device_Name AS name, d.Host AS host,
   LEFT JOIN dbo.WN_HIK_Groups g ON g.Id = d.Group_id
   LEFT JOIN dbo.WN_Locations l ON l.Id = d.LocationId`;
 // Both lookups honour the request's location scope (see access.js): a
-// non-admin login never receives an admin-only location's machines.
+// non-admin login never receives another location's machines.
 export async function getDeviceById(id) {
   const dev = await getRow(`${DEVICE_SELECT} WHERE d.Id=?`, [Number(id)]);
   return dev && isRestricted() && isHiddenDevice(dev) ? null : dev;

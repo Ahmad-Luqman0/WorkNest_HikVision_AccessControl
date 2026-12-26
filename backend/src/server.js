@@ -12,7 +12,7 @@ import { extRouter, ensureApiKey } from './routes/ext.js';
 import { authRouter, requireAuth } from './auth.js';
 import { syncAllPending, syncEmployee } from './sync.js';
 import { getRoster, getCardTable, invalidateRoster } from './machineCache.js';
-import { scopeMiddleware, asSystem, hiddenDevSql, isRestricted, dropHiddenRows, ADMIN_ONLY_LOCATIONS } from './access.js';
+import { scopeMiddleware, asSystem, hiddenDevSql, isRestricted, dropHiddenRows, currentScope, scopeAllows, onlyPeopleOn } from './access.js';
 import { startScheduler, runExpiryPass, runCredentialSync, runOnlineCheck, syncCredentialGroup, replayPendingOps, archiveEvents, sweepFaceVault, syncUsersTable, closeCredentialGaps, syncCardGrants, refreshSnapshots } from './scheduler.js';
 import { securityHeaders, loginRateLimiter, hardwareRateLimiter, apiRateLimiter } from './security.js';
 import { notFoundHandler, errorHandler, asyncHandler, BadRequestError } from './errors.js';
@@ -139,7 +139,7 @@ app.get('/api/cron/probe-egress', async (req, res) => {
   }
 });
 app.use('/api', requireAuth);   // everything else needs a logged-in session
-app.use('/api', scopeMiddleware); // non-admin logins never see admin-only locations (access.js)
+app.use('/api', scopeMiddleware); // non-admin logins only see their own location (access.js)
 app.use('/api/devices', devicesRouter);
 app.use('/api/cards', cardsRouter);
 app.use('/api/bookings-feed', bookingsRouter);
@@ -147,24 +147,24 @@ app.use('/api/bookings-feed', bookingsRouter);
 // --- Server-Sent Events (SSE) Live Activity Stream ---
 const sseClients = new Set();
 
-// Device ids of admin-only locations, refreshed at most once a minute, so
-// live activity from those machines never reaches non-admin dashboards.
-let _hiddenIds = { at: 0, ids: new Set() };
-async function hiddenDeviceIds() {
-  if (Date.now() - _hiddenIds.at > 60000) {
+// Machine -> location, refreshed at most once a minute, so live activity only
+// reaches dashboards that may see that machine's location.
+let _devLocs = { at: 0, map: new Map() };
+async function deviceLocations() {
+  if (Date.now() - _devLocs.at > 60000) {
     try {
       const rows = await asSystem(() => getAllDevices());
-      _hiddenIds = { at: Date.now(), ids: new Set(rows.filter((d) => ADMIN_ONLY_LOCATIONS.includes(Number(d.location_id))).map((d) => Number(d.id))) };
-    } catch { /* keep the previous set */ }
+      _devLocs = { at: Date.now(), map: new Map(rows.map((d) => [Number(d.id), d.location_id])) };
+    } catch { /* keep the previous map */ }
   }
-  return _hiddenIds.ids;
+  return _devLocs.map;
 }
 
 export async function broadcastEvent(event) {
   const data = `data: ${JSON.stringify(event)}\n\n`;
-  const hidden = event?.device_id != null ? (await hiddenDeviceIds()).has(Number(event.device_id)) : false;
+  const locs = event?.device_id != null ? await deviceLocations() : null;
   for (const client of sseClients) {
-    if (hidden && client._restricted) continue;
+    if (locs && !scopeAllows(client._scope, locs.get(Number(event.device_id)))) continue;
     try {
       client.write(data);
     } catch {
@@ -185,7 +185,7 @@ app.get('/api/events/stream', (req, res) => {
   res.flushHeaders?.();
 
   res.write(`data: ${JSON.stringify({ type: 'connected', ts: new Date().toISOString() })}\n\n`);
-  res._restricted = isRestricted();
+  res._scope = currentScope();
   sseClients.add(res);
 
   const heartbeat = setInterval(() => {
@@ -519,6 +519,9 @@ app.get('/api/roster', async (req, res) => {
     for (const r of await getRows("SELECT u.employee_no, u.name, t.Name AS tag FROM dbo.WN_HIK_Users u JOIN dbo.WN_HIK_Tags t ON t.Id = u.tag_id"))
       tags[`${r.employee_no}||${String(r.name || '').trim().toLowerCase()}`] = r.tag;
   } catch { tags = undefined; tagList = undefined; }
+  const people = rosters.flatMap((r) => r.users || []);
+  cnics = onlyPeopleOn(cnics, people);
+  tags = onlyPeopleOn(tags, people);
   res.json({ ok: true, rosters, ...(cnics ? { cnics } : {}), ...(tags ? { tags } : {}), ...(tagList ? { tagList } : {}) });
 });
 

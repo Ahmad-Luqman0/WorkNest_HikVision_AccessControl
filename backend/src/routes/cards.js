@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { getRow, getRows, run, sp, getAllDevices, logSync } from '../db.js';
-import { hiddenDevSql } from '../access.js';
+import { hiddenDevSql, hiddenDeviceIds } from '../access.js';
 import { syncEmployee } from '../sync.js';
 import * as isapi from '../isapi.js';
 import { getRoster, getCardTable } from '../machineCache.js';
@@ -31,8 +31,23 @@ async function withGrants(row) {
 
 
 
+// Is this card on a machine the signed-in account may not use?
+async function hiddenGrantsOf(cardId) {
+  const hidden = await hiddenDeviceIds();
+  if (!hidden.size) return [];
+  return (await getRows('SELECT device_id FROM dbo.WN_HIK_AccessGrants WHERE employee_id = ?', [Number(cardId)])).filter((g) => hidden.has(Number(g.device_id)));
+}
+
 async function cardRows() {
-  const rows = await getRows(`SELECT * FROM dbo.WN_HIK_Employees WHERE kind='card' ORDER BY id DESC`);
+  let rows = await getRows(`SELECT * FROM dbo.WN_HIK_Employees WHERE kind='card' ORDER BY id DESC`);
+  // Cards used only at another location are not this account's business;
+  // cards on no machine at all stay listed so they can be assigned.
+  const hidden = await hiddenDeviceIds();
+  if (hidden.size) {
+    const seen = new Set(); const elsewhere = new Set();
+    for (const g of await getRows('SELECT employee_id, device_id FROM dbo.WN_HIK_AccessGrants')) (hidden.has(Number(g.device_id)) ? elsewhere : seen).add(g.employee_id);
+    rows = rows.filter((r) => seen.has(r.id) || !elsewhere.has(r.id));
+  }
   try {
     const dash = await getRows('SELECT id, username FROM dbo.WN_HIK_DashboardUsers');
     const uname = new Map(dash.map((u) => [u.id, u.username]));
@@ -113,8 +128,9 @@ cardsRouter.get('/', async (req, res) => {
 cardsRouter.post('/', async (req, res) => {
   const { card_no, label, valid_begin, valid_end, auto_delete } = req.body;
   if (!card_no) return res.status(400).json({ error: 'card_no required' });
-  const deviceIds = [...new Set((req.body.device_ids || []).map(Number))].filter(Boolean);
   try {
+    const hidden = await hiddenDeviceIds();
+    const deviceIds = [...new Set((req.body.device_ids || []).map(Number))].filter((d) => d && !hidden.has(d));
     // No person number until the card is assigned to someone — employee_no
     // then mirrors the holder (kept current by the reconciler).
     const name = (label && label.trim()) || `Card ${card_no}`;
@@ -200,8 +216,10 @@ cardsRouter.put('/:id/grants', async (req, res) => {
   const id = Number(req.params.id);
   const row = await getRow(`SELECT * FROM dbo.WN_HIK_Employees WHERE id=? AND kind='card'`, [id]);
   if (!row) return res.status(404).json({ error: 'not found' });
-  const wanted = new Set((req.body.device_ids || []).map(Number));
-  const existing = await getRows('SELECT * FROM dbo.WN_HIK_AccessGrants WHERE employee_id=?', [id]);
+  // grants on another location's machines are neither added nor removed here
+  const hidden = await hiddenDeviceIds();
+  const wanted = new Set((req.body.device_ids || []).map(Number).filter((d) => !hidden.has(d)));
+  const existing = (await getRows('SELECT * FROM dbo.WN_HIK_AccessGrants WHERE employee_id=?', [id])).filter((g) => !hidden.has(Number(g.device_id)));
   const existingIds = new Set(existing.map((g) => g.device_id));
   for (const did of wanted) {
     if (!existingIds.has(did)) {
@@ -236,6 +254,7 @@ cardsRouter.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
   const row = await getRow(`SELECT * FROM dbo.WN_HIK_Employees WHERE id=? AND kind='card'`, [id]);
   if (!row) return res.status(404).json({ error: 'not found' });
+  if ((await hiddenGrantsOf(id)).length) return res.status(403).json({ error: 'This card is also used at another location — ask an admin to delete it.' });
   await sp('WN_HIK_Grant_MarkRemoving', { employee_id: id });
   let results = [];
   try {

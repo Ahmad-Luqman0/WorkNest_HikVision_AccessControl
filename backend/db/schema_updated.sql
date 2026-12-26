@@ -50,7 +50,8 @@ CREATE TABLE dbo.WN_HIK_DashboardUsers (
   [Display_password] NVARCHAR(256) NULL,
   [Status] INT NOT NULL DEFAULT ((1)),
   [Created_by] INT NULL,
-  [Updated_by] INT NULL
+  [Updated_by] INT NULL,
+  [LocationId] INT NULL -- FK_WN_HIK_DashboardUsers_Location -> WN_Locations(Id); the location a non-admin login works for
 );
 GO
 ALTER TABLE dbo.WN_HIK_DashboardUsers ADD CONSTRAINT PK_WN_HIK_DashboardUsers PRIMARY KEY (Id);

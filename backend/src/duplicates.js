@@ -346,10 +346,66 @@ export function duplicateIndex(records, ev) {
 
 // ---------------------------------------------------------------- templates
 async function vaultFingers(no) {
-  return getRows('SELECT finger_no, template FROM dbo.WN_HIK_FpVault WHERE employee_no=? ORDER BY updated_at DESC', [String(no)]);
+  return getRows('SELECT finger_no, template, updated_at FROM dbo.WN_HIK_FpVault WHERE employee_no=? ORDER BY updated_at DESC', [String(no)]);
 }
 async function vaultFace(no) {
   return (await getRow('SELECT TOP 1 model_data FROM dbo.WN_HIK_FaceVault WHERE employee_no=? ORDER BY updated_at DESC', [String(no)]))?.model_data || null;
+}
+
+// One template per finger of ONE employee number: slot -> {template, source, at}.
+// Every machine exports its own encoding of a finger, so two templates that
+// differ are NOT two fingers — within a number, the slot is the finger.
+// Vault first, then (READ-only) machine exports for slots the vault lacks.
+async function fingersOf(no, rec, byDev) {
+  const own = new Map();
+  for (const v of await vaultFingers(no).catch(() => [])) {
+    const slot = Number(v.finger_no) || 1;
+    if (!own.has(slot)) own.set(slot, { template: v.template, source: `vault #${no}`, at: v.updated_at || null });
+  }
+  const holders = (rec?.machines || []).filter((m) => m.fp > 0).sort((a, b) => Number(b.entrance) - Number(a.entrance)).slice(0, 4);
+  for (const m of holders) {
+    const dev = byDev.get(m.device_id); if (!dev) continue;
+    try {
+      for (const p of await isapi.readFingerprints(dev, no)) {
+        const slot = Number(p.fingerPrintID) || 1;
+        if (!own.has(slot)) own.set(slot, { template: p.fingerData, source: `machine ${dev.name} #${no}`, at: null });
+      }
+    } catch { /* unreachable */ }
+  }
+  return own;
+}
+
+// Which of the duplicate's slots are PROVEN to be a finger the kept number
+// already has: a machine refused it under the other number after both were
+// last enrolled. Without proof the finger is carried over — a spare finger is
+// harmless, a lost one locks the person out.
+async function sameFingerSlots({ keepNo, dupNo, keepFingers, dupFingers, records }) {
+  const same = new Set();
+  if (!keepFingers.size || !dupFingers.size) return same;
+  // one machine holding a finger for BOTH numbers accepted them as different
+  const keepOn = new Set((records.get(keepNo)?.machines || []).filter((m) => m.fp > 0).map((m) => m.device_id));
+  if ((records.get(dupNo)?.machines || []).some((m) => m.fp > 0 && keepOn.has(m.device_id))) return same;
+  const ms = (t) => (t ? new Date(t).getTime() : NaN);
+  let rows = [];
+  try {
+    rows = await getRows(
+      `SELECT TOP 500 Detail AS detail, [Timestamp] AS ts FROM dbo.WN_HIK_SyncLog WITH (NOLOCK)
+       WHERE Action = 'sync-fingerprint' AND (Detail LIKE ? OR Detail LIKE ?) ORDER BY Id DESC`,
+      [`%"duplicateWith":"${keepNo}"%`, `%"duplicateWith":"${dupNo}"%`]);
+  } catch { return same; }
+  for (const r of rows) {
+    let d; try { d = JSON.parse(r.detail); } catch { continue; }
+    const from = String(d.employeeNo); const other = String(d.duplicateWith);
+    const slot = Number(d.fingerPrintID) || 1;
+    let k; let dupSlot;
+    if (from === dupNo && other === keepNo) { dupSlot = slot; k = [...keepFingers.values()]; }
+    else if (from === keepNo && other === dupNo && dupFingers.size === 1) { dupSlot = [...dupFingers.keys()][0]; k = [keepFingers.get(slot)]; }
+    else continue;
+    const enrolled = [dupFingers.get(dupSlot), ...k].map((f) => ms(f?.at));
+    // an unknown or later enrolment means the refusal may be about an old finger
+    if (enrolled.every((t) => ms(r.ts) >= t)) same.add(dupSlot);
+  }
+  return same;
 }
 
 // Gather every credential the merged person must keep: finger templates (slot
@@ -357,28 +413,26 @@ async function vaultFace(no) {
 // whatever the machines export (READ-only calls). save=true vaults everything
 // under the KEPT number.
 async function harvest({ keepNo, dupNos, records, devs, save }) {
-  const fingers = new Map(); // slot -> {template, source}
-  const claim = (slot, template, source) => {
-    if ([...fingers.values()].some((f) => f.template === template)) return;
-    let s = Number(slot) || 1;
-    while (fingers.has(s) && s < 10) s++; // a different finger on a taken slot moves to a free slot
-    if (!fingers.has(s)) fingers.set(s, { template, source });
-  };
   const keepFirst = [keepNo, ...dupNos];
-  for (const no of keepFirst) for (const v of await vaultFingers(no).catch(() => []))
-    if (!fingers.has(Number(v.finger_no)) || no !== keepNo) claim(v.finger_no, v.template, `vault #${no}`);
+  const byDev = new Map(devs.map((d) => [d.id, d]));
+  const fingers = await fingersOf(keepNo, records.get(keepNo), byDev); // slot -> {template, source}
+  const keepFingers = new Map(fingers);
+  for (const no of dupNos) {
+    const own = await fingersOf(no, records.get(no), byDev);
+    const same = await sameFingerSlots({ keepNo, dupNo: no, keepFingers, dupFingers: own, records });
+    for (const [slot, f] of own) {
+      if (same.has(slot) || [...fingers.values()].some((x) => x.template === f.template)) continue;
+      let s = slot;
+      if (fingers.has(s)) { s = 1; while (fingers.has(s) && s <= 10) s++; } // another finger on a taken slot moves to a free one
+      if (s <= 10) fingers.set(s, f);
+    }
+  }
   let face = null;
   for (const no of keepFirst) { const m = await vaultFace(no).catch(() => null); if (m) { face = { model: m, source: `vault #${no}` }; break; } }
 
-  const byDev = new Map(devs.map((d) => [d.id, d]));
-  // READ-only exports from machines (entrances first): fingers the vault lacks, and the face.
+  // the face, READ-only from the machines (entrances first), when the vault has none
   for (const no of keepFirst) {
     const rec = records.get(no); if (!rec) continue;
-    const holders = rec.machines.filter((m) => m.fp > 0).sort((a, b) => Number(b.entrance) - Number(a.entrance)).slice(0, 4);
-    for (const m of holders) {
-      const dev = byDev.get(m.device_id); if (!dev) continue;
-      try { for (const p of await isapi.readFingerprints(dev, no)) claim(p.fingerPrintID, p.fingerData, `machine ${dev.name} #${no}`); } catch { /* unreachable */ }
-    }
     if (!face) {
       for (const m of rec.machines.filter((x) => x.face > 0).sort((a, b) => Number(b.entrance) - Number(a.entrance)).slice(0, 3)) {
         const dev = byDev.get(m.device_id); if (!dev) continue;
@@ -389,7 +443,8 @@ async function harvest({ keepNo, dupNos, records, devs, save }) {
   const cards = [...new Set(keepFirst.flatMap((no) => (records.get(no)?.machines || []).flatMap((m) => m.cards)))];
   if (save) {
     const keepName = records.get(keepNo)?.name || '';
-    for (const [slot, f] of fingers) await saveFpTemplate(keepNo, keepName, slot, f.template);
+    // rows already in the vault are left alone: re-saving would make them look newly enrolled
+    for (const [slot, f] of fingers) if (f.source !== `vault #${keepNo}`) await saveFpTemplate(keepNo, keepName, slot, f.template);
     if (face) await saveFaceTemplate(keepNo, keepName, face.model);
   }
   return { fingers, face, cards };
@@ -506,7 +561,7 @@ export async function mergePrepare({ keepNo, removeNos }) {
 // the finger and card numbers it held) -> credentials added to the keep record.
 async function mergeOneDevice(dev, ctx) {
   const { keepNo, keepName, dupNos, wanted, fingers, faceModel, cards, rec } = ctx; // ctx.acceptRescan: delete even when no template can be moved
-  const out = { device_id: dev.id, device: dev.name, ok: true, queued: false, steps: [], conflicts: [], errors: [] };
+  const out = { device_id: dev.id, device: dev.name, ok: true, queued: false, steps: [], conflicts: [], errors: [], sameSlots: [] };
   const fail = (msg) => { out.ok = false; out.errors.push(msg); };
   const snapKeep = rec.get(keepNo)?.machines.find((m) => m.device_id === dev.id) || null;
   const snapDups = dupNos.filter((n) => rec.get(n)?.machines.some((m) => m.device_id === dev.id));
@@ -578,6 +633,7 @@ async function mergeOneDevice(dev, ctx) {
       if (fingers.size && keepFp < fingers.size) {
         let have = new Set();
         if (keepFp) { try { have = new Set((await isapi.readFingerprints(dev, keepNo)).map((q) => q.fingerPrintID)); } catch { /* unknown */ } }
+        const haveKnown = !keepFp || have.size > 0;
         const missing = [...fingers].filter(([slot]) => !have.has(slot));
         // remember what the old number holds so it can be put back
         const removed = [];
@@ -603,7 +659,11 @@ async function mergeOneDevice(dev, ctx) {
         let addErr = null;
         for (const [slot, tmpl] of missing) {
           const r = await isapi.addFingerprint(dev, keepNo, tmpl, slot);
-          if (r.ok || /alreadyexist/i.test(String(r.subStatusCode || '')) || String(r.duplicateWith) === keepNo) continue;
+          if (String(r.duplicateWith) === keepNo) { // the machine itself says: a finger this number already has
+            if (haveKnown) out.sameSlots.push(slot);
+            continue;
+          }
+          if (r.ok || /alreadyexist/i.test(String(r.subStatusCode || ''))) continue;
           if (r.duplicateWith) out.conflicts.push({ deviceId: dev.id, deviceName: dev.name, employeeNo: keepNo, duplicateWith: String(r.duplicateWith), kind: 'fingerprint' });
           addErr = `finger ${slot}: ${isapi.describe(r)}`; break;
         }
@@ -694,6 +754,10 @@ export async function mergeDevices({ keepNo, removeNos, deviceIds, onlyIds, acce
       results.push(await mergeOneDevice(dev, { keepNo, keepName: keep.name, dupNos: removeNos, wanted, fingers, faceModel, cards, rec: records, acceptRescan: !!acceptRescan }));
     }
   }));
+  // A machine recognised a carried-over finger as one the kept number already
+  // has: drop the spare copy so it is not offered to other machines forever.
+  const spare = [...new Set(results.flatMap((r) => r.sameSlots || []))];
+  for (const slot of spare) if (fingers.size > 1) { await run('DELETE FROM dbo.WN_HIK_FpVault WHERE employee_no=? AND finger_no=?', [keepNo, slot]).catch(() => {}); fingers.delete(slot); }
   return { results };
 }
 
@@ -735,13 +799,17 @@ export async function mergeFinalize({ keepNo, removeNos }) {
   const done = [];
   await withTransaction(async (q) => {
     for (const dup of removeNos) {
-      // 1) fingerprint vault: slots the kept record lacks are copied, then the duplicate's rows go
-      const keepFp = await q('SELECT finger_no, template FROM dbo.WN_HIK_FpVault WHERE employee_no=?', [keepNo]);
-      const taken = new Set(keepFp.map((r) => Number(r.finger_no)));
-      for (const r of await q('SELECT finger_no, template FROM dbo.WN_HIK_FpVault WHERE employee_no=?', [dup])) {
-        if (keepFp.some((k) => k.template === r.template)) continue;
-        let s = Number(r.finger_no) || 1; while (taken.has(s) && s < 10) s++;
-        if (!taken.has(s)) { await q('INSERT INTO dbo.WN_HIK_FpVault (employee_no, name, finger_no, template) VALUES (?,?,?,?)', [keepNo, keepName, s, r.template]); taken.add(s); }
+      // 1) fingerprint vault: the "prepare" step already stored every distinct finger under the kept
+      //    number; copying again here would bring back other encodings of the same finger. Only when
+      //    the kept number has nothing at all are the duplicate's templates carried over.
+      const keepFp = await q('SELECT finger_no FROM dbo.WN_HIK_FpVault WHERE employee_no=?', [keepNo]);
+      if (!keepFp.length) {
+        const taken = new Set();
+        for (const r of await q('SELECT finger_no, template FROM dbo.WN_HIK_FpVault WHERE employee_no=? ORDER BY updated_at DESC', [dup])) {
+          const s = Number(r.finger_no) || 1; if (taken.has(s)) continue;
+          taken.add(s);
+          await q('INSERT INTO dbo.WN_HIK_FpVault (employee_no, name, finger_no, template) VALUES (?,?,?,?)', [keepNo, keepName, s, r.template]);
+        }
       }
       await q('DELETE FROM dbo.WN_HIK_FpVault WHERE employee_no=?', [dup]);
       // 2) face vault

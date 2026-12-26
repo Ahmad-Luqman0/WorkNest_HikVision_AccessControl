@@ -4,7 +4,7 @@ import * as isapi from '../isapi.js';
 import { getRoster, getCardTable, invalidateRoster } from '../machineCache.js';
 import { duplicateMessage, holderName } from '../duplicates.js';
 import { syncCredentialGroup } from '../scheduler.js';
-import { asSystem } from '../access.js';
+import { asSystem, onlyPeopleOn } from '../access.js';
 
 export const devicesRouter = Router();
 
@@ -304,6 +304,7 @@ devicesRouter.get('/:id/users', async (req, res) => {
   try {
     // offline machines serve their last roster snapshot via getRoster
     const users = hideAdmins(req, await getRoster(dev));
+    cnics = onlyPeopleOn(cnics, users);
     // Attach the actual card numbers per user (one bulk read for the whole
     // machine — not one call per user).
     let cardsBy = new Map();

@@ -3064,7 +3064,7 @@ async function users() {
   $('#u_sync_all')?.addEventListener('click', () => triggerFleetSyncAll(devs));
   _usersDevsRef = devs;
   $('#u_dups')?.addEventListener('click', () => dupUi().openList());
-  $('#u_add').addEventListener('click', () => addUserModal(_usersDevId === 'all' ? devs[0] : devs.find((d) => d.id == _usersDevId), devs, _usersDevId === 'all'));
+  $('#u_add').addEventListener('click', () => addUserModal(_usersDevId === 'all' ? devs[0] : devs.find((d) => d.id == _usersDevId), devsAll, _usersDevId === 'all', devs));
   $('#u_import')?.addEventListener('click', () => importUsersModal(devs));
   $('#u_daypass').addEventListener('click', () => dayPassModal(devs));
 
@@ -5025,10 +5025,20 @@ function tagCard(entry, devs) {
   });
 }
 
-function addUserModal(srcDev, devs, checkAll = false) {
+// allDevs: every machine this login may use; tableDevs: the machines the Users
+// table behind the form is showing (it is reloaded after creating).
+function addUserModal(srcDev, allDevs, checkAll = false, tableDevs = allDevs) {
   const isEntrance = (d) => String(d.grp || '').trim().toLowerCase().startsWith('entrance');
-  const checks = devs.map((d) => {
-    const isChecked = isEntrance(d) || (!checkAll && d.id === srcDev.id);
+  // Admins with more than one location pick where the person works: rooms,
+  // machines and the pre-ticked entrances below all follow that choice.
+  const sites = siteLocations(allDevs);
+  const pickSite = dashRole === 'admin' && sites.length > 1;
+  const siteNow = pickSite ? (srcDev?.location_id != null ? String(srcDev.location_id) : sites[0].id) : 'all';
+  let devs = [];
+  const setSite = (site) => { devs = site === 'all' ? allDevs : allDevs.filter((d) => String(d.location_id) === site); };
+  setSite(siteNow);
+  const checksHtml = () => devs.map((d) => {
+    const isChecked = isEntrance(d) || (!checkAll && d.id === srcDev?.id);
     const displayName = (d.name && d.name !== d.host) ? d.name : (d.code ? `Machine ${d.code}` : `Machine #${d.id}`);
     return `
     <label class="dev-check-item slim">
@@ -5040,6 +5050,16 @@ function addUserModal(srcDev, devs, checkAll = false) {
       ${d.host ? `<span class="dev-host mono">${esc(d.host)}:${esc(String(d.port || ''))}</span>` : ''}
     </label>`;
   }).join('');
+  const roomsHtml = () => `<option value="">— not a room tenant —</option>` +
+    devs.filter((d) => d.code && !isEntrance(d))
+      .map((d) => `<option value="${d.id}">Room ${esc(d.code)}${d.name && d.name !== 'Room ' + d.code ? ' — ' + esc(d.name) : ''}</option>`).join('');
+  const machinesHtml = () => `
+      ${groupSelectHtml(devs)}
+      <div class="input-wrap search">
+        <svg class="input-icon left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="au_filter" placeholder="Search machines… e.g. 315" autocomplete="off">
+      </div>
+      <div class="device-checklist compact">${checksHtml()}</div>`;
   openModal(`
     <h2>Add user</h2>
     <p class="modal-sub">One employee # everywhere — the person is created on every machine you select.</p>
@@ -5086,6 +5106,15 @@ function addUserModal(srcDev, devs, checkAll = false) {
 
     <div class="form-section">
       <div class="form-section-head">Access settings</div>
+      ${pickSite ? `
+      <div class="field">
+        <label for="au_loc">Location <span style="color:#f87171">*</span></label>
+        <select id="au_loc">
+          ${sites.map((l) => `<option value="${esc(l.id)}" ${l.id === siteNow ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}
+          <option value="all">All locations</option>
+        </select>
+        <div class="field-help">Only this location’s rooms and machines are listed below. Changing it resets the machines you ticked.</div>
+      </div>` : ''}
       <div class="two-col">
         <div class="field">
           <label for="au_role">Access level</label>
@@ -5093,11 +5122,7 @@ function addUserModal(srcDev, devs, checkAll = false) {
         </div>
         <div class="field">
           <label for="au_room">Tenant of room</label>
-          <select id="au_room">
-            <option value="">— not a room tenant —</option>
-            ${devs.filter((d) => d.code && !String(d.grp || '').trim().toLowerCase().startsWith('entrance'))
-      .map((d) => `<option value="${d.id}">Room ${esc(d.code)}${d.name && d.name !== 'Room ' + d.code ? ' — ' + esc(d.name) : ''}</option>`).join('')}
-          </select>
+          <select id="au_room">${roomsHtml()}</select>
           <div class="field-help">Auto-selects their room plus all entrances below.</div>
         </div>
       </div>
@@ -5116,12 +5141,7 @@ function addUserModal(srcDev, devs, checkAll = false) {
 
     <div class="form-section">
       <div class="form-section-head">Machines</div>
-      ${groupSelectHtml(devs)}
-      <div class="input-wrap search">
-        <svg class="input-icon left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input id="au_filter" placeholder="Search machines… e.g. 315" autocomplete="off">
-      </div>
-      <div class="device-checklist compact">${checks}</div>
+      <div id="au_machines">${machinesHtml()}</div>
       <div class="field" style="margin-top:16px">
         <label for="au_fpdev">Fingerprint machine</label>
         <select id="au_fpdev"></select>
@@ -5133,22 +5153,31 @@ function addUserModal(srcDev, devs, checkAll = false) {
       <button class="btn ghost" id="au_cancel">Cancel</button>
       <button class="btn primary" id="au_save">Create user</button>
     </div>`);
-  wireGroupSelect(devs, 'au-dev');
-  limitRoomSelection('au-dev', devs);
+  const wireMachines = () => {
+    wireGroupSelect(devs, 'au-dev');
+    limitRoomSelection('au-dev', devs);
+    wireChecklistFilter('au_filter');
+    document.querySelectorAll('.au-dev').forEach((c) => c.addEventListener('change', refreshFpOptions));
+    refreshFpOptions();
+  };
+  $('#au_loc')?.addEventListener('change', (e) => {
+    setSite(e.target.value);
+    $('#au_room').innerHTML = roomsHtml();
+    $('#au_machines').innerHTML = machinesHtml();
+    wireMachines();
+  });
   // Tenant dropdown drives the checklist: their room + the full Entrance
   // group get ticked (other rooms unticked), so fingerprint/card access
   // covers the entrances and their own door.
   $('#au_room')?.addEventListener('change', () => {
     const roomId = String($('#au_room').value);
-    const isEntr = (d) => String(d.grp || '').trim().toLowerCase().startsWith('entrance');
     document.querySelectorAll('.au-dev').forEach((c) => {
       const d = devs.find((x) => String(x.id) === String(c.value));
       if (!d) return;
-      const want = isEntr(d) ? true : String(d.id) === roomId ? true : roomId ? false : c.checked;
+      const want = isEntrance(d) ? true : String(d.id) === roomId ? true : roomId ? false : c.checked;
       if (c.checked !== want) { c.checked = want; c.dispatchEvent(new Event('change')); }
     });
   });
-  wireChecklistFilter('au_filter');
   // Show the auto-generated employee # (checked across all machines + DB).
   $('#au_no').placeholder = 'auto…';
   api.get('/devices/next-employee-no').then((r) => {
@@ -5171,12 +5200,11 @@ function addUserModal(srcDev, devs, checkAll = false) {
     else if (hasCard) sel.value = '';
     else if (sel.options.length > 1) sel.selectedIndex = 1; // default: first ticked machine
   }
-  document.querySelectorAll('.au-dev').forEach((c) => c.addEventListener('change', refreshFpOptions));
   $('#au_card').addEventListener('input', () => {
     refreshFpOptions();
     if ($('#au_card').value.trim()) $('#au_fpdev').value = ''; // card entered → default to card only
   });
-  refreshFpOptions();
+  wireMachines();
 
   // Populate the tag dropdown if it wasn't already loaded (Users page unvisited).
   if (!_tagList.length) {
@@ -5265,8 +5293,8 @@ function addUserModal(srcDev, devs, checkAll = false) {
     else if (cardBad.length) toast(`User ${employeeNo} added; card failed on ${cardBad.map((b) => b.device).join(', ')}: ${cardBad[0].cardError}`, 'err');
     else toast(`User ${employeeNo}${body.card_no ? ' + card' : ''} added on ${results.length} machine${results.length === 1 ? '' : 's'}`, 'ok');
     const fpDev = fpDevId && deviceIds.includes(fpDevId) ? devs.find((d) => d.id === fpDevId) : null;
-    if (fpDev && employeeNo) await captureFp(fpDev, employeeNo, devs, deviceIds);
-    if ($('#u_table')) loadUsersTable(devs);
+    if (fpDev && employeeNo) await captureFp(fpDev, employeeNo, tableDevs, deviceIds);
+    if ($('#u_table')) loadUsersTable(tableDevs);
   });
 }
 
@@ -6199,8 +6227,7 @@ async function dashusers() {
     return;
   }
   $('#viewActions').innerHTML = '<button class="btn primary" id="du_add">+ Add user</button>';
-  $('#du_add').addEventListener('click', () => addDashUserModal());
-  content.innerHTML = skeletonTable(['Username', 'Name', 'Role', 'Status', 'Created', '']);
+  content.innerHTML = skeletonTable(['Username', 'Name', 'Role', 'Location', 'Status', 'Created', '']);
   const r = await api.get('/auth/users');
   if (current !== 'dashusers') return; // view changed while loading
   if (!r.ok) { if (!r.__auth) content.innerHTML = `<div class="empty">${esc(r.error || 'Failed to load accounts')}</div>`; return; }
@@ -6209,18 +6236,22 @@ async function dashusers() {
       <td><b>${esc(u.username)}</b> ${u.username === me.username ? '<small class="hint">(you)</small>' : ''}</td>
       <td>${esc(u.name || '—')}</td>
       <td><span class="badge ${u.role === 'admin' ? 'admin' : ''}">${esc(u.role)}</span></td>
+      <td>${u.role === 'admin' ? '<small class="hint">All locations</small>' : u.location_name ? esc(u.location_name) : '<span class="badge blocked">Not assigned</span>'}</td>
       <td>${Number(u.status) === 0 ? '<span class="badge blocked">disabled</span>' : '<span class="badge synced">active</span>'}</td>
       <td class="nowrap"><small class="hint">${esc(String(u.created_at || '—').replace('T', ' ').slice(0, 16))}${u.created_by_name ? ' · by ' + esc(u.created_by_name) : ''}</small></td>
       <td class="row-actions">
+        ${u.role === 'admin' ? '' : `<button class="btn sm" data-setloc="${esc(u.username)}">Change location</button>`}
         <button class="btn sm" data-reset="${esc(u.username)}">Reset password</button>
         ${u.username === me.username ? '' : `<button class="btn sm" data-togglestatus="${esc(u.username)}" data-newstatus="${Number(u.status) === 0 ? 1 : 0}">${Number(u.status) === 0 ? 'Enable' : 'Disable'}</button>
         <button class="btn sm danger" data-deluser="${esc(u.username)}">Delete</button>`}
       </td>
     </tr>`).join('');
   content.innerHTML = `<div class="table-wrapper"><table><thead><tr>
-      <th>Username</th><th>Name</th><th>Role</th><th>Status</th><th>Created</th><th></th>
+      <th>Username</th><th>Name</th><th>Role</th><th>Location</th><th>Status</th><th>Created</th><th></th>
     </tr></thead><tbody>${rows}</tbody></table></div>
-    <p class="hint" style="margin-top:14px">Admins manage machines, people and these accounts. Users can operate the dashboard but cannot manage accounts.</p>`;
+    <p class="hint" style="margin-top:14px">Admins manage machines, people and these accounts. Users only see and operate the machines of their assigned location, and cannot manage accounts.</p>`;
+  $('#du_add').onclick = () => addDashUserModal(r.locations || []);
+  content.querySelectorAll('[data-setloc]').forEach((b) => b.addEventListener('click', () => dashUserLocationModal(r.users.find((u) => u.username === b.dataset.setloc), r.locations || [])));
   content.querySelectorAll('[data-reset]').forEach((b) => b.addEventListener('click', () => resetDashPasswordModal(b.dataset.reset, me)));
   content.querySelectorAll('[data-togglestatus]').forEach((b) => b.addEventListener('click', async () => {
     const disabling = b.dataset.newstatus === '0';
@@ -6250,7 +6281,31 @@ async function dashusers() {
   }));
 }
 
-function addDashUserModal() {
+const locationOptions = (locations, selected) => `<option value="">— pick a location —</option>` +
+  locations.map((l) => `<option value="${l.id}" ${Number(selected) === l.id ? 'selected' : ''}>${esc(l.name)}</option>`).join('');
+
+function dashUserLocationModal(user, locations) {
+  openModal(`
+    <h2>Change location <small class="hint">${esc(user.username)}</small></h2>
+    <div class="field"><label for="dl_loc">Location</label>
+      <select id="dl_loc">${locationOptions(locations, user.location_id)}</select>
+      <div class="field-help">${esc(user.username)} will only see and use this location’s machines, including where they are already signed in.</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn ghost" id="dl_cancel">Cancel</button>
+      <button class="btn primary" id="dl_save">Save location</button>
+    </div>`);
+  $('#dl_cancel').addEventListener('click', closeModal);
+  $('#dl_save').addEventListener('click', async () => {
+    const location_id = Number($('#dl_loc').value);
+    if (!location_id) { toast('Pick a location', 'err'); return; }
+    const r = await api.post(`/auth/users/${encodeURIComponent(user.username)}/location`, { location_id });
+    if (r.ok) { closeModal(); toast('Location saved', 'ok'); dashusers(); }
+    else if (!r.__auth) toast(r.error || 'Failed', 'err');
+  });
+}
+
+function addDashUserModal(locations) {
   openModal(`
     <h2>Add dashboard user</h2>
     <div class="two-col">
@@ -6261,17 +6316,25 @@ function addDashUserModal() {
     <div class="field"><label>Role</label>
       <select id="du_role"><option value="user">User (dashboard access)</option><option value="admin">Admin (can manage accounts)</option></select>
     </div>
+    <div class="field" id="du_locwrap"><label for="du_loc">Location</label>
+      <select id="du_loc">${locationOptions(locations)}</select>
+      <div class="field-help">They will only see and use this location’s machines.</div>
+    </div>
     <div class="modal-actions">
       <button class="btn ghost" id="du_cancel">Cancel</button>
       <button class="btn primary" id="du_save">Add user</button>
     </div>`);
   $('#du_cancel').addEventListener('click', closeModal);
+  $('#du_role').addEventListener('change', () => { $('#du_locwrap').style.display = $('#du_role').value === 'admin' ? 'none' : ''; });
   $('#du_save').addEventListener('click', async () => {
     const username = $('#du_user').value.trim();
     const password = $('#du_pass').value;
     if (!username) { toast('Username required', 'err'); return; }
     if (password.length < 6) { toast('Password must be at least 6 characters', 'err'); return; }
-    const r = await api.post('/auth/users', { username, name: $('#du_name').value.trim() || undefined, password, role: $('#du_role').value });
+    const role = $('#du_role').value;
+    const location_id = role === 'admin' ? undefined : Number($('#du_loc').value) || undefined;
+    if (role !== 'admin' && !location_id) { toast('Pick the location this user works at', 'err'); return; }
+    const r = await api.post('/auth/users', { username, name: $('#du_name').value.trim() || undefined, password, role, location_id });
     if (r.ok) { closeModal(); toast(`User "${username}" (${r.role}) can now sign in`, 'ok'); dashusers(); }
     else if (!r.__auth) toast(r.error || 'Failed', 'err');
   });
@@ -7286,7 +7349,8 @@ function renderCommandPalette(query) {
         closeCommandPalette();
         let devs = _cmdCachedDevs;
         if (!devs.length) devs = await api.get('/devices');
-        addUserModal(devs[0], devs, true);
+        const shown = applyLocFilter(devs);
+        addUserModal(shown[0], devs, true, shown);
       },
     },
     {

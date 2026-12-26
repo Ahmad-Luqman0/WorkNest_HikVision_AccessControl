@@ -14,6 +14,7 @@ import { getRow, getRows, run, sp, getAllDevices, getDeviceById, logSync, dashUs
 import * as isapi from '../isapi.js';
 import { syncEmployee } from '../sync.js';
 import { getRoster } from '../machineCache.js';
+import { asSystem, isRestricted, ownLocationSql } from '../access.js';
 
 export const bookingsRouter = Router();
 
@@ -60,7 +61,7 @@ async function bookingsQuery(whereExtra = '', params = []) {
      FROM dbo.WN_Bookings b WITH (NOLOCK)
      JOIN dbo.WN_Spaces s WITH (NOLOCK) ON s.Id = b.SpaceId
      ${typeJoin}
-     WHERE b.IsDeleted = 0 ${SPACE_FILTER} ${whereExtra}
+     WHERE b.IsDeleted = 0 ${SPACE_FILTER} ${whereExtra}${ownLocationSql('s.LocationId')}
      ORDER BY b.StartOn DESC`,
     params
   );
@@ -170,7 +171,7 @@ bookingsRouter.get('/', async (req, res) => {
   try {
     // Reconcile renewals in the background — the carried-over counts show on
     // the next refresh; don't make the page wait on machine calls.
-    migrateRenewedBookings().catch(() => {});
+    asSystem(() => migrateRenewedBookings()).catch(() => {});
     const bookings = await bookingsQuery('AND b.EndOn >= SYSDATETIME()');
     const counts = new Map();
     const enrolled = await getRows(
@@ -321,6 +322,7 @@ bookingsRouter.post('/:id/attendees', async (req, res) => {
 // Remove one attendee from a booking (deleted from every machine immediately).
 bookingsRouter.delete('/:id/attendees/:employeeNo', async (req, res) => {
   try {
+    if (isRestricted() && !(await bookingsQuery('AND b.Id = ?', [Number(req.params.id)]))[0]) return res.status(404).json({ ok: false, error: 'booking not found' });
     const row = await getRow(
       'SELECT * FROM dbo.WN_HIK_Employees WHERE booking_ref=? AND employee_no=?',
       [REF(Number(req.params.id)), String(req.params.employeeNo)]
