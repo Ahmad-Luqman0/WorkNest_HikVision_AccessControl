@@ -34,6 +34,13 @@ function validCnic(c) {
 }
 
 const isEntrance = (dev) => String(dev.grp || '').trim().toLowerCase().startsWith('entrance');
+const siteOf = (dev) => String(dev.location_id ?? '');
+// Locations where any of these records is already on an entrance. A merged
+// person belongs on every entrance THERE, never on another location's doors.
+const entranceSites = (recs, devices) => {
+  const held = new Set(recs.filter(Boolean).flatMap((r) => r.machines).map((m) => m.device_id));
+  return new Set(devices.filter((d) => isEntrance(d) && held.has(d.id)).map(siteOf));
+};
 const isMember = (no) => { const n = Number(no); return !Number.isFinite(n) || n < 9000; }; // 9000+ = visitors / day passes
 const numSort = (a, b) => (Number(a) - Number(b)) || String(a).localeCompare(String(b));
 
@@ -421,8 +428,9 @@ export async function buildPlan({ keepNo, removeNos, deviceIds }) {
   const h = await harvest({ keepNo, dupNos: removeNos, records, devs: devices, save: false });
 
   const machineIds = new Set([keep, ...dups].flatMap((r) => r.machines.map((m) => m.device_id)));
-  // the merged record must be on EVERY entrance (some records are missing on one or two)
-  if ([keep, ...dups].some((r) => r.machines.some((m) => m.entrance))) for (const d of devices) if (isEntrance(d)) machineIds.add(d.id);
+  // the merged record must be on EVERY entrance of its own location(s) (some records are missing on one or two)
+  const sites = entranceSites([keep, ...dups], devices);
+  for (const d of devices) if (isEntrance(d) && sites.has(siteOf(d))) machineIds.add(d.id);
   const devPlans = [];
   const warnings = [];
   const finalRooms = []; const finalEntrances = [];
@@ -675,8 +683,8 @@ export async function mergeDevices({ keepNo, removeNos, deviceIds, onlyIds, acce
   const faceModel = await vaultFace(keepNo);
   const cards = [...new Set([keepNo, ...removeNos].flatMap((no) => (records.get(no)?.machines || []).flatMap((m) => m.cards)))];
   const only = onlyIds ? new Set(onlyIds.map(Number)) : null;
-  const touchesEntrance = [keepNo, ...removeNos].some((n) => records.get(n)?.machines.some((m) => m.entrance));
-  const targets = devices.filter((d) => (!only || only.has(d.id)) && ((touchesEntrance && isEntrance(d)) || [keepNo, ...removeNos].some((n) => records.get(n)?.machines.some((m) => m.device_id === d.id))));
+  const sites = entranceSites([keepNo, ...removeNos].map((n) => records.get(n)), devices);
+  const targets = devices.filter((d) => (!only || only.has(d.id)) && ((isEntrance(d) && sites.has(siteOf(d))) || [keepNo, ...removeNos].some((n) => records.get(n)?.machines.some((m) => m.device_id === d.id))));
   const results = [];
   const queue = [...targets];
   await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
