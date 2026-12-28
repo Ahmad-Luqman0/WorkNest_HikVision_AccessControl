@@ -1806,7 +1806,7 @@ const ACTION_LABELS = {
   test: 'Connection test', 'add-user': 'User added', 'delete-user': 'User deleted',
   'capture-fingerprint': 'Fingerprint captured', 'store-fingerprint': 'Fingerprint enrolled',
   'capture-card': 'Card read', 'store-card': 'Card attached', 'delete-card': 'Card removed',
-  'merge-duplicate': 'Duplicate person merged', 'capture-face': 'Face captured', 'store-face': 'Face enrolled', 'card-expiry': 'Card expiry applied',
+  'merge-duplicate': 'Duplicate person merged', 'capture-face': 'Face captured', 'store-face': 'Face enrolled', 'backup-face': 'Face backed up', 'card-expiry': 'Card expiry applied',
   'time-sync': 'Clock synced', online: 'Machine back online', offline: 'Machine went offline',
   'sync-fingerprint': 'Fingerprint auto-synced', 'sync-card': 'Card auto-synced', 'sync-face': 'Face auto-synced',
   'edit-user': 'User edited', 'delete-face': 'Face removed',
@@ -3964,6 +3964,7 @@ function enrollFace(entry, devs) {
       else if (!r.ok) toast(`Failed: ${r.error || 'no face captured'}`, 'err');
       else if ((r.duplicates || []).length) await dupUi().reportDuplicate(r.duplicates[0], `Face enrolled on ${dev.name}, but ${repBad.length} machine${repBad.length === 1 ? '' : 's'} refused it. ${repBad.find((x) => x.duplicate)?.error || ''}`, u.employeeNo);
       else if (repBad.length) toast(`Enrolled on ${dev.name}, but copy failed on ${repBad.map((x) => x.device).join(', ')}: ${repBad[0].error || ''}`, 'err');
+      else if (r.backedUp === false) toast('Face enrolled and working, but the database backup failed — capture it again later to retry.', 'err');
       else toast(`Face enrolled${repOk.length ? ` on ${1 + repOk.length} machines` : ''}`, 'ok');
       if ($('#u_table')) loadUsersTable(devs);
     } finally { captureBusy = false; }

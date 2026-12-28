@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getAllDevices, getDeviceById, getRow, run, sp, logSync, logAudit, queueOp, isUnreachableErr, saveFpTemplate } from '../db.js';
+import { getAllDevices, getDeviceById, getRow, run, sp, logSync, logAudit, queueOp, isUnreachableErr, saveFpTemplate, saveFaceTemplate } from '../db.js';
 import * as isapi from '../isapi.js';
 import { getRoster, getCardTable, invalidateRoster } from '../machineCache.js';
 import { duplicateMessage, holderName } from '../duplicates.js';
@@ -1146,6 +1146,28 @@ devicesRouter.get('/:id/users/:employeeNo/cards', async (req, res) => {
   }
 });
 
+// Copy a just-stored face from the machine into the DB vault, replacing any
+// older one, so it survives a wiped machine. The full vault sweep does not run
+// in the cloud; this only talks to the one machine already in use. The machine
+// may need a moment to build the template, hence the retries.
+async function vaultFace(dev, employeeNo) {
+  let error = 'the machine returned no face';
+  for (let i = 0; i < 3; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 700));
+    try {
+      const faces = await isapi.readFaces(dev, employeeNo);
+      if (!faces[0]?.modelData) continue;
+      const person = await isapi.getPerson(dev, employeeNo);
+      if (!person) { error = 'person not found on the machine'; continue; }
+      await saveFaceTemplate(employeeNo, person.name || '', faces[0].modelData);
+      logSync(null, dev.id, 'backup-face', true, { employeeNo });
+      return true;
+    } catch (e) { error = String(e.message || e); }
+  }
+  logSync(null, dev.id, 'backup-face', false, { employeeNo, error });
+  return false;
+}
+
 // Enroll a face: the terminal shows its face-capture UI, the person looks at
 // the camera, and the captured face is stored for this user on the device.
 devicesRouter.post('/:id/users/:employeeNo/capture-face', liveOnly, async (req, res) => {
@@ -1162,6 +1184,7 @@ devicesRouter.post('/:id/users/:employeeNo/capture-face', liveOnly, async (req, 
       if (stored.duplicateKind === 'face') return res.status(502).json({ ok: false, error: await duplicateMessage(stored), duplicate: await dupInfo('face', employeeNo, stored.duplicateWith) });
       return res.status(502).json({ ok: false, error: isapi.describe(stored) });
     }
+    const backedUp = await vaultFace(dev, employeeNo);
     // Replicate the captured face to the user's other machines.
     const replicateIds = [...new Set((req.body?.replicate_device_ids || []).map(Number))]
       .filter((id) => id && id !== dev.id);
@@ -1179,7 +1202,7 @@ devicesRouter.post('/:id/users/:employeeNo/capture-face', liveOnly, async (req, 
       }
     }
     invalidateRoster();
-    res.json({ ok: true, replicated, duplicates: replicated.filter((x) => x.duplicate).map((x) => x.duplicate) });
+    res.json({ ok: true, backedUp, replicated, duplicates: replicated.filter((x) => x.duplicate).map((x) => x.duplicate) });
   } catch (e) {
     res.status(502).json({ ok: false, error: String(e.message || e) });
   }
