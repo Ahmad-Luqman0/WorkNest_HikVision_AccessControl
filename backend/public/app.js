@@ -371,33 +371,41 @@ function initCardSpotlights() {
 }
 
 // Global Event / Telemetry Definitions
+// Keep in step with backend/src/eventCategories.js (Hikvision's own meanings).
 const EVENT_LABELS = {
   1: 'Entry authorized',
   2: 'Card + password',
-  21: 'Exit button pressed',
-  22: 'Door closed',
-  23: 'Door open timeout',
-  24: 'Door opened',
-  25: 'Lock released',
-  26: 'Door normal open stop',
-  27: 'Remote unlock',
-  31: 'Door unlocked',
+  8: 'Card expired',
+  9: 'Unregistered card',
+  21: 'Door unlocked',
+  22: 'Door locked',
+  23: 'Exit button pressed (inside)',
+  24: 'Exit button released',
+  25: 'Door opened (sensor)',
+  26: 'Door closed (sensor)',
+  27: 'Door opened abnormally',
+  28: 'Door open timeout',
   38: 'Fingerprint OK',
   39: 'Fingerprint denied',
   75: 'Face OK',
   76: 'Face not recognized',
-  112: 'Entry denied (expired)',
+  104: 'Live-face check failed',
+  112: 'Face does not match ID card',
+  151: 'Wrong password',
 };
 const eventLabel = (e) => EVENT_LABELS[e.minor] || `Event ${e.minor}`;
-const EVENT_DENIED = new Set([23, 39, 76, 112]);
+const EVENT_DENIED = new Set([8, 9, 39, 76, 104, 112, 151]);
+const EXIT_BUTTON = 23;
+const isFaceEvent = (e) => e.minor === 75 || e.minor === 76 || e.minor === 104;
+const isDoorEvent = (e) => e.minor >= 21 && e.minor <= 28;
 
 // How did the person authenticate? Derived from the event's minor code + data.
 function entryMethod(e) {
   if (e.minor === 38 || e.minor === 39) return 'fingerprint';
-  if (e.minor === 75 || e.minor === 76) return 'face';
+  if (isFaceEvent(e)) return 'face';
   if (e.cardNo) return 'card';
-  if ((e.minor >= 21 && e.minor <= 26) || e.minor === 31) return 'door';
-  if (e.minor === 27) return 'remote';
+  if (e.minor === EXIT_BUTTON) return 'exit';
+  if (isDoorEvent(e)) return 'door';
   return 'other';
 }
 
@@ -913,12 +921,12 @@ async function openHourlyInflowModal(hour, count, isPeak, analyticsData) {
       <!-- Secondary Controls: Category Filter Pills -->
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;" id="hrFilterPills">
         <button class="hr-pill-btn active" data-filter="all">All (${rawEvents.length})</button>
-        <button class="hr-pill-btn" data-filter="members">Member Scans (${rawEvents.filter(e => e.minor === 75 || e.minor === 76 || e.minor === 38 || e.minor === 39 || e.cardNo).length})</button>
+        <button class="hr-pill-btn" data-filter="members">Member Scans (${rawEvents.filter(e => isFaceEvent(e) || e.minor === 38 || e.minor === 39 || e.cardNo).length})</button>
         ${methodCounts.fp ? `<button class="hr-pill-btn" data-filter="fp">Fingerprint (${methodCounts.fp})</button>` : ''}
         ${methodCounts.face ? `<button class="hr-pill-btn" data-filter="face">Face (${methodCounts.face})</button>` : ''}
         ${methodCounts.card ? `<button class="hr-pill-btn" data-filter="card">Card (${methodCounts.card})</button>` : ''}
         ${methodCounts.denied ? `<button class="hr-pill-btn" data-filter="denied">Denied (${methodCounts.denied})</button>` : ''}
-        ${rawEvents.some(e => (e.minor >= 21 && e.minor <= 26) || e.minor === 31) ? `<button class="hr-pill-btn" data-filter="relay">Exit Buttons / Sensors</button>` : ''}
+        ${rawEvents.some(isDoorEvent) ? `<button class="hr-pill-btn" data-filter="relay">Exit Buttons / Sensors</button>` : ''}
       </div>
     </div>
 
@@ -948,13 +956,13 @@ async function openHourlyInflowModal(hour, count, isPeak, analyticsData) {
 
     const filtered = rawEvents.filter((ev) => {
       const isDenied = EVENT_DENIED.has(ev.minor);
-      const isDoorRelay = (ev.minor >= 21 && ev.minor <= 26) || ev.minor === 31;
-      const isMemberScan = ev.minor === 75 || ev.minor === 76 || ev.minor === 38 || ev.minor === 39 || Boolean(ev.cardNo);
+      const isDoorRelay = isDoorEvent(ev);
+      const isMemberScan = isFaceEvent(ev) || ev.minor === 38 || ev.minor === 39 || Boolean(ev.cardNo);
 
       if (activeFilter === 'members' && !isMemberScan) return false;
       if (activeFilter === 'relay' && !isDoorRelay) return false;
       if (activeFilter === 'denied' && !isDenied) return false;
-      if (activeFilter === 'face' && ev.minor !== 75 && ev.minor !== 76) return false;
+      if (activeFilter === 'face' && !isFaceEvent(ev)) return false;
       if (activeFilter === 'fp' && ev.minor !== 38 && ev.minor !== 39) return false;
       if (activeFilter === 'card' && !ev.cardNo) return false;
 
@@ -986,8 +994,7 @@ async function openHourlyInflowModal(hour, count, isPeak, analyticsData) {
     }
 
     tbody.innerHTML = filtered.map((ev) => {
-      const isDoorRelay = (ev.minor >= 21 && ev.minor <= 26) || ev.minor === 31;
-      const isRemoteUnlock = ev.minor === 27 || ev.minor === 28;
+      const isDoorRelay = isDoorEvent(ev);
       const isDenied = EVENT_DENIED.has(ev.minor);
       const timeStr = ev.time ? formatTime12(ev.time, true) : '—';
       const empNo = ev.employeeNoString ? `#${ev.employeeNoString}` : '—';
@@ -998,13 +1005,9 @@ async function openHourlyInflowModal(hour, count, isPeak, analyticsData) {
       let avatarHtml = '';
 
       if (isDoorRelay) {
-        displayName = 'Exit Button / Door Sensor';
-        subDetail = ev.minor === 21 ? 'Physical push-to-exit' : (ev.minor === 22 ? 'Door contact closed' : (ev.minor === 24 ? 'Door contact opened' : (ev.minor === 23 ? 'Door open timeout' : 'Door sensor trigger')));
+        displayName = ev.minor === 23 || ev.minor === 24 ? 'Exit Button' : 'Door';
+        subDetail = eventLabel(ev);
         avatarHtml = `<span class="avatar-badge sm" style="background:rgba(255,255,255,0.06);color:var(--text-muted);border-color:var(--border);" title="Hardware Door Sensor">HW</span>`;
-      } else if (isRemoteUnlock) {
-        displayName = 'Remote Door Release';
-        subDetail = 'Triggered from console';
-        avatarHtml = `<span class="avatar-badge sm" style="background:rgba(99,102,241,0.15);color:#818cf8;border-color:rgba(99,102,241,0.3);" title="Remote Unlock">RC</span>`;
       } else if (isDenied && !ev.name && !ev.employeeNoString) {
         displayName = 'Unregistered Person';
         subDetail = ev.cardNo ? `Unassigned Card #${ev.cardNo}` : 'Unknown fingerprint / face';
@@ -1016,25 +1019,22 @@ async function openHourlyInflowModal(hour, count, isPeak, analyticsData) {
       }
 
       let methodBadge = '';
-      if (ev.minor === 75 || ev.minor === 76) {
+      if (isFaceEvent(ev)) {
         methodBadge = `<span class="badge" style="background:rgba(56,189,248,0.12);color:#38bdf8;border:1px solid rgba(56,189,248,0.3);font-size:11px;font-weight:600;">Face</span>`;
       } else if (ev.minor === 38 || ev.minor === 39) {
         methodBadge = `<span class="badge" style="background:rgba(168,85,247,0.12);color:#c084fc;border:1px solid rgba(168,85,247,0.3);font-size:11px;font-weight:600;">Fingerprint</span>`;
       } else if (ev.cardNo) {
         methodBadge = `<span class="badge" style="background:rgba(234,179,8,0.12);color:#facc15;border:1px solid rgba(234,179,8,0.3);font-size:11px;font-weight:600;">Card</span>`;
       } else if (isDoorRelay) {
-        methodBadge = `<span class="badge muted" style="font-size:11px;font-weight:600;">Door Sensor</span>`;
-      } else if (isRemoteUnlock) {
-        methodBadge = `<span class="badge muted" style="font-size:11px;font-weight:600;">Remote</span>`;
+        methodBadge = `<span class="badge muted" style="font-size:11px;font-weight:600;">${ev.minor === 23 || ev.minor === 24 ? 'Exit Button' : 'Door'}</span>`;
       } else {
         methodBadge = `<span class="badge muted" style="font-size:11px;font-weight:600;">Terminal</span>`;
       }
 
       let statusBadge = '';
       if (isDoorRelay) {
-        statusBadge = ev.minor === 23
-          ? `<span class="badge danger" style="font-size:11px;padding:2px 7px;">Open Timeout</span>`
-          : `<span class="badge muted" style="font-size:11px;padding:2px 7px;">Door Opened</span>`;
+        const short = { 21: 'Unlocked', 22: 'Locked', 23: 'Pressed', 24: 'Released', 25: 'Opened', 26: 'Closed', 27: 'Abnormal', 28: 'Open Timeout' }[ev.minor];
+        statusBadge = `<span class="badge ${ev.minor >= 27 ? 'danger' : 'muted'}" style="font-size:11px;padding:2px 7px;">${short}</span>`;
       } else if (isDenied) {
         statusBadge = `<span class="badge danger" style="font-size:11px;padding:2px 7px;" title="Door remained locked — access denied">Denied (Locked)</span>`;
       } else {
@@ -1106,7 +1106,7 @@ async function openHourlyInflowModal(hour, count, isPeak, analyticsData) {
     const rows = [headers.join(',')];
     for (const ev of rawEvents) {
       const isDenied = EVENT_DENIED.has(ev.minor);
-      const mLabel = (ev.minor === 75 || ev.minor === 76) ? 'Face' : ((ev.minor === 38 || ev.minor === 39) ? 'Fingerprint' : (ev.cardNo ? 'Card' : 'Door'));
+      const mLabel = isFaceEvent(ev) ? 'Face' : ((ev.minor === 38 || ev.minor === 39) ? 'Fingerprint' : (ev.cardNo ? 'Card' : (ev.minor === 23 || ev.minor === 24 ? 'Exit button' : 'Door')));
       rows.push([
         `"${String(ev.time || '').replace(/"/g, '""')}"`,
         `"${String(ev.name || '').replace(/"/g, '""')}"`,
@@ -1114,7 +1114,7 @@ async function openHourlyInflowModal(hour, count, isPeak, analyticsData) {
         `"${String(ev.device || '').replace(/"/g, '""')}"`,
         `"${mLabel}"`,
         `"${String(ev.cardNo || '').replace(/"/g, '""')}"`,
-        `"${isDenied ? 'Denied' : 'Authorized'}"`,
+        `"${isDenied ? 'Denied' : (isDoorEvent(ev) ? eventLabel(ev) : 'Authorized')}"`,
         `"${String(ev.serialNo || '').replace(/"/g, '""')}"`
       ].join(','));
     }
@@ -4307,9 +4307,9 @@ async function openMemberDrawer(employeeNo, rawName = '') {
     timelineEl.innerHTML = `
       <div class="timeline-stream">
         ${events.map((ev) => {
-          const isDenied = ev.minor === 39 || ev.minor === 76;
+          const isDenied = EVENT_DENIED.has(ev.minor);
           const timeStr = ev.time ? formatTime12(ev.time, false) : 'Just now';
-          const method = ev.minor === 38 || ev.minor === 39 ? 'Fingerprint' : (ev.minor === 75 || ev.minor === 76 ? 'Face Recognition' : (ev.cardNo ? `Card ${ev.cardNo}` : 'Terminal Verification'));
+          const method = ev.minor === 38 || ev.minor === 39 ? 'Fingerprint' : (isFaceEvent(ev) ? 'Face Recognition' : (ev.cardNo ? `Card ${ev.cardNo}` : 'Terminal Verification'));
           return `
             <div class="timeline-node">
               <div class="timeline-dot ${isDenied ? 'denied' : 'granted'}">
@@ -5809,6 +5809,7 @@ async function logs() {
           <option value="fingerprint">Fingerprint</option>
           <option value="card">Card</option>
           <option value="face">Face</option>
+          <option value="exit">Exit button</option>
           <option value="other">Other</option>
         </select>
         <label class="hint">Result</label>
@@ -5877,8 +5878,8 @@ function renderEntries() {
   const holder = $('#log_table');
   if (!holder || _logMode !== 'entries' || !_logEvents) return;
   const r = _logEvents;
-  // Person events tell you WHO; denied events give context.
-  let events = (r.events || []).filter((e) => e.name || e.employeeNoString || e.cardNo || EVENT_DENIED.has(e.minor));
+  // Person events tell you WHO; denied events and exit-button presses give context.
+  let events = (r.events || []).filter((e) => e.name || e.employeeNoString || e.cardNo || EVENT_DENIED.has(e.minor) || e.minor === EXIT_BUTTON);
 
   // Machine filter options (kept in sync with the data, selection preserved).
   const machineSel = $('#log_machine');
@@ -5915,7 +5916,7 @@ function renderEntries() {
     })}`;
     return;
   }
-  const METHOD_LABEL = { fingerprint: 'Fingerprint', card: 'Card', face: 'Face', door: 'Door sensor', remote: 'Remote unlock', other: '—' };
+  const METHOD_LABEL = { fingerprint: 'Fingerprint', card: 'Card', face: 'Face', exit: 'Exit button', door: 'Door', other: '—' };
   const rows = events.map((e) => {
     const who = e.name || (e.employeeNoString ? `User ${e.employeeNoString}` : '—');
     const method = entryMethod(e);
@@ -5934,7 +5935,7 @@ function renderEntries() {
         </div>
       </td>
       <td>${esc(e.device)}</td>
-      <td>${method === 'door' || method === 'remote' ? `<small class="hint">${esc(METHOD_LABEL[method])}</small>` : esc(METHOD_LABEL[method])}${cred ? ` <small class="hint">${esc(cred)}</small>` : ''}</td>
+      <td>${method === 'door' || method === 'exit' ? `<small class="hint">${esc(METHOD_LABEL[method])}</small>` : esc(METHOD_LABEL[method])}${cred ? ` <small class="hint">${esc(cred)}</small>` : ''}</td>
       <td><span class="badge ${denied ? 'error' : 'synced'}">${esc(eventLabel(e))}</span></td>
     </tr>`;
   }).join('');

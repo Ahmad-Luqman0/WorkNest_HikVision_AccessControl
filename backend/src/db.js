@@ -187,10 +187,14 @@ async function ensureEventCategories() {
         WHEN NOT MATCHED THEN INSERT (Code, Label, Is_denied) VALUES (s.code, ?, ?);`,
         [Number(code), m.label, m.denied ? 1 : 0, m.label, m.denied ? 1 : 0]);
     }
-    // keep the denormalized details column in step with the mapping
-    await run(`UPDATE e SET e.access_event_details = c.Label
+    // keep the denormalized details column in step with the mapping — in
+    // batches, so relabelling a common code can't hit the request timeout
+    await run(`WHILE 1 = 1 BEGIN
+      UPDATE TOP (10000) e SET e.access_event_details = c.Label
       FROM dbo.WN_HIK_Events e JOIN dbo.WN_HIK_EventCategories c ON c.Code = e.access_event
-      WHERE e.access_event_details IS NULL OR e.access_event_details <> c.Label`);
+      WHERE e.access_event_details IS NULL OR e.access_event_details <> c.Label;
+      IF @@ROWCOUNT = 0 BREAK;
+    END`);
   } catch (e) {
     console.error('[db] ensureEventCategories:', e.message);
   }

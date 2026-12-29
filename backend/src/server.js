@@ -16,7 +16,7 @@ import { scopeMiddleware, asSystem, hiddenDevSql, isRestricted, dropHiddenRows, 
 import { startScheduler, runExpiryPass, runCredentialSync, runOnlineCheck, syncCredentialGroup, replayPendingOps, archiveEvents, sweepFaceVault, syncUsersTable, closeCredentialGaps, syncCardGrants, refreshSnapshots } from './scheduler.js';
 import { securityHeaders, loginRateLimiter, hardwareRateLimiter, apiRateLimiter } from './security.js';
 import { notFoundHandler, errorHandler, asyncHandler, BadRequestError } from './errors.js';
-import { categoryLabel } from './eventCategories.js';
+import { categoryLabel, isDeniedCategory, DENIED_CODES } from './eventCategories.js';
 import { listDuplicateGroups, compareById, buildPlan, mergePrepare, mergeDevices, mergeFinalize, collectRecords, loadEvidence, duplicateIndex, holderName } from './duplicates.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -932,7 +932,7 @@ app.get('/api/stats', async (req, res) => {
     const [todayRow, yestRow, uniqueTodayRow, lastEventRow] = await Promise.all([
       getRow('SELECT COUNT(*) AS n FROM dbo.WN_HIK_SyncLog WHERE CAST([Timestamp] AS DATE) = ?', [todayStr]).catch(() => ({ n: 0 })),
       getRow('SELECT COUNT(*) AS n FROM dbo.WN_HIK_SyncLog WHERE CAST([Timestamp] AS DATE) = ?', [yestStr]).catch(() => ({ n: 0 })),
-      getRow(`SELECT COUNT(DISTINCT employee_no) AS n FROM dbo.WN_HIK_Events WITH (NOLOCK) WHERE event_time >= CAST(GETDATE() AS DATE) AND employee_no IS NOT NULL${hiddenDevSql('device_id')}`).catch(async () => {
+      getRow(`SELECT COUNT(DISTINCT employee_no) AS n FROM dbo.WN_HIK_Events WITH (NOLOCK) WHERE event_time >= CAST(GETDATE() AS DATE) AND employee_no IS NOT NULL AND ISNULL(access_event, 0) NOT IN (${DENIED_CODES})${hiddenDevSql('device_id')}`).catch(async () => {
         return getRow("SELECT COUNT(DISTINCT Employee_id) AS n FROM dbo.WN_HIK_SyncLog WITH (NOLOCK) WHERE CAST([Timestamp] AS DATE) = ? AND Employee_id IS NOT NULL", [todayStr]).catch(() => ({ n: 0 }));
       }),
       getRow(`SELECT TOP 1 employee_no, name, device_name, event_time, card_no, access_event, access_event_details, access_event AS minor FROM dbo.WN_HIK_Events WITH (NOLOCK) WHERE name IS NOT NULL AND name <> '' AND event_time >= CAST(GETDATE() AS DATE)${hiddenDevSql('device_id')} ORDER BY event_time DESC`).catch(() => null),
@@ -948,7 +948,6 @@ app.get('/api/stats', async (req, res) => {
     }
 
     const uniqueToday = Number(uniqueTodayRow?.n) || 0;
-    const DENIED_MINORS = new Set([23, 39, 76, 112]);
     const lastEvent = lastEventRow ? {
       employeeNo: lastEventRow.employee_no || '',
       name: lastEventRow.name || '',
@@ -956,7 +955,7 @@ app.get('/api/stats', async (req, res) => {
       time: lastEventRow.event_time ? new Date(lastEventRow.event_time).toISOString() : null,
       cardNo: lastEventRow.card_no || '',
       minor: lastEventRow.minor,
-      ok: !DENIED_MINORS.has(Number(lastEventRow.minor)),
+      ok: !isDeniedCategory(lastEventRow.minor),
     } : null;
 
     res.json({
@@ -1088,7 +1087,7 @@ app.get('/api/analytics', async (req, res) => {
       getRows(
         `SELECT TOP 10 employee_no, name, COUNT(*) AS count
          FROM dbo.WN_HIK_Events WITH (NOLOCK)
-         WHERE event_time BETWEEN ? AND ? AND (employee_no IS NOT NULL OR name IS NOT NULL)${hiddenDevSql('device_id')}
+         WHERE event_time BETWEEN ? AND ? AND (employee_no IS NOT NULL OR name IS NOT NULL) AND ISNULL(access_event, 0) NOT IN (${DENIED_CODES})${hiddenDevSql('device_id')}
          GROUP BY employee_no, name
          ORDER BY count DESC`,
         [`${from}T00:00:00`, `${to}T23:59:59`]
@@ -1250,13 +1249,12 @@ app.get('/api/analytics/hourly-details', async (req, res) => {
     ).size;
     const machineCounts = {};
     const methodCounts = { face: 0, fp: 0, card: 0, other: 0, denied: 0 };
-    const DENIED_MINORS = new Set([23, 39, 76, 112]);
 
     for (const e of combinedEvents) {
       const dName = e.device || 'Unknown Terminal';
       machineCounts[dName] = (machineCounts[dName] || 0) + 1;
-      if (DENIED_MINORS.has(e.minor)) methodCounts.denied++;
-      if (e.minor === 75 || e.minor === 76) methodCounts.face++;
+      if (isDeniedCategory(e.minor)) methodCounts.denied++;
+      if (e.minor === 75 || e.minor === 76 || e.minor === 104) methodCounts.face++;
       else if (e.minor === 38 || e.minor === 39) methodCounts.fp++;
       else if (e.cardNo) methodCounts.card++;
       else methodCounts.other++;
@@ -1297,7 +1295,7 @@ app.get('/api/statement', async (req, res) => {
               COUNT(*) AS scans
        FROM dbo.WN_HIK_Events e WITH (NOLOCK)
        WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?${hiddenDevSql('e.device_id')}
-         AND e.access_event NOT IN (9, 23, 24, 39, 76, 112)
+         AND e.access_event NOT IN (${DENIED_CODES})
        GROUP BY CONVERT(varchar(10), e.event_time, 126)
        ORDER BY day`,
       [emp, from, to]
@@ -1307,7 +1305,7 @@ app.get('/api/statement', async (req, res) => {
       `SELECT CONVERT(varchar(10), e.event_time, 126) AS day, e.device_name, COUNT(*) AS n
        FROM dbo.WN_HIK_Events e WITH (NOLOCK)
        WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?${hiddenDevSql('e.device_id')}
-         AND e.access_event NOT IN (9, 23, 24, 39, 76, 112)
+         AND e.access_event NOT IN (${DENIED_CODES})
        GROUP BY CONVERT(varchar(10), e.event_time, 126), e.device_name`,
       [emp, from, to]
     );
@@ -1323,7 +1321,7 @@ app.get('/api/statement', async (req, res) => {
               e.device_name, e.access_event_details AS label, e.access_event AS code
        FROM dbo.WN_HIK_Events e WITH (NOLOCK)
        WHERE e.employee_no = ? AND e.event_time BETWEEN ? AND ?${hiddenDevSql('e.device_id')}
-         AND e.access_event NOT IN (9, 23, 24, 39, 76, 112)
+         AND e.access_event NOT IN (${DENIED_CODES})
        ORDER BY e.event_time`,
       [emp, from, to]
     );
@@ -1433,6 +1431,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
       `SELECT device_name AS name, COUNT(*) AS count
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
        WHERE ${userWhere}${hiddenDevSql('device_id')}
+         AND ISNULL(access_event, 0) NOT IN (${DENIED_CODES})
          AND event_time BETWEEN ? AND ?
        GROUP BY device_name
        ORDER BY count DESC`,
@@ -1444,6 +1443,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
       `SELECT DATEPART(hour, event_time) AS hr, COUNT(*) AS count
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
        WHERE ${userWhere}${hiddenDevSql('device_id')}
+         AND ISNULL(access_event, 0) NOT IN (${DENIED_CODES})
          AND event_time BETWEEN ? AND ?
        GROUP BY DATEPART(hour, event_time)`,
       [...userParams, `${from}T00:00:00`, `${to}T23:59:59`]
@@ -1469,6 +1469,7 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
       `SELECT COUNT(*) AS total, MIN(event_time) AS first_scan, MAX(event_time) AS last_scan
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
        WHERE ${userWhere}${hiddenDevSql('device_id')}
+         AND ISNULL(access_event, 0) NOT IN (${DENIED_CODES})
          AND event_time BETWEEN ? AND ?`,
       [...userParams, `${from}T00:00:00`, `${to}T23:59:59`]
     ).catch(() => ({ total: 0, first_scan: null, last_scan: null }));
@@ -1499,7 +1500,8 @@ app.get('/api/analytics/user/:employeeNo', async (req, res) => {
     const allTimeRow = await getRow(
       `SELECT COUNT(*) AS total
        FROM dbo.WN_HIK_Events WITH (NOLOCK)
-       WHERE ${userWhere}${hiddenDevSql('device_id')}`,
+       WHERE ${userWhere}${hiddenDevSql('device_id')}
+         AND ISNULL(access_event, 0) NOT IN (${DENIED_CODES})`,
       userParams
     ).catch(() => ({ total: 0 }));
 
