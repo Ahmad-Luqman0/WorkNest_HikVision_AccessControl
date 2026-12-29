@@ -6967,6 +6967,12 @@ function parseAuditDiff(l) {
     res.badge = 'Door Unlock';
     res.badgeCls = 'synced';
     res.title = 'Remote Door Pulse Command';
+    if (act === 'mobile-unlock') {
+      const office = / for (.+)$/.exec(info.raw || '')?.[1];
+      res.title = 'Door Unlocked From the App';
+      res.summaryHtml = `<small class="hint">Unlocked from the app${office ? ` for ${esc(office)}` : ''}</small>`;
+      return res;
+    }
     res.summaryHtml = `<small class="hint">${esc(l.target || 'Door')} — ${esc(info.cmd || 'Momentary unlock pulse')}</small>`;
     return res;
   }
@@ -7096,7 +7102,7 @@ async function auditView() {
   if (current !== 'audit') return;
   if (!data.ok) { content.innerHTML = `<div class="empty">Failed to load audit trail: ${esc(data.error)}</div>`; return; }
 
-  const allLogs = data.logs || [];
+  let allLogs = data.logs || [];
 
   content.innerHTML = `
     <div class="audit-toolbar">
@@ -7174,7 +7180,7 @@ async function auditView() {
           <td><b>${esc(l.actor)}</b></td>
           <td><span class="badge ${diff.badgeCls}">${esc(diff.badge)}</span></td>
           <td>${esc(l.target || '—')}</td>
-          <td class="nowrap"><small class="hint tabular-nums">${esc(l.ip || '127.0.0.1')}</small></td>
+          <td class="nowrap"><small class="hint tabular-nums">${esc(l.ip || '—')}</small></td>
           <td style="max-width:320px;">${diff.summaryHtml}</td>
           <td style="text-align:right; white-space:nowrap;">
             <button class="btn sm diff-btn" data-audit-diff="${idx}">Inspect Diff ▾</button>
@@ -7192,6 +7198,17 @@ async function auditView() {
   };
 
   renderAuditRows();
+
+  // Live view: pick up new entries quietly, keeping the search, filter and scroll.
+  clearInterval(_autoTimer);
+  _autoTimer = setInterval(async () => {
+    const idle = () => current === 'audit' && $('#modalBackdrop').hidden && !$('#loginOverlay');
+    if (!idle() || document.hidden) return;
+    const fresh = await api.get('/audit-logs?limit=300').catch(() => null);
+    if (!fresh?.ok || !idle() || fresh.logs?.[0]?.id === allLogs[0]?.id) return;
+    allLogs = fresh.logs || [];
+    renderAuditRows();
+  }, 15000);
 
   $('#auditSearchInput')?.addEventListener('input', (e) => {
     _auditSearch = e.target.value;

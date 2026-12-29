@@ -459,16 +459,37 @@ export function setLogSyncSubscriber(fn) {
   _logSyncSubscriber = fn;
 }
 
-// Fire-and-forget activity log via the WN_HIK_Log_Write proc. Never throws.
+// Log writes still on their way to the database. On Vercel the function can be
+// frozen as soon as the response goes out, which would drop them, so responses
+// wait for these (see settleLogWrites in server.js).
+const _logWrites = new Set();
+function trackLogWrite(p) {
+  _logWrites.add(p);
+  p.finally(() => _logWrites.delete(p));
+}
+export function hasLogWrites() {
+  return _logWrites.size > 0;
+}
+// Resolves once the current log writes are done, or after maxMs. Never rejects.
+export async function settleLogWrites(maxMs = 3000) {
+  let timer;
+  await Promise.race([
+    Promise.allSettled([..._logWrites]),
+    new Promise((resolve) => { timer = setTimeout(resolve, maxMs); }),
+  ]);
+  clearTimeout(timer);
+}
+
+// Activity log via the WN_HIK_Log_Write proc. Callers don't wait. Never throws.
 export function logSync(employee_id, device_id, action, ok, detail) {
   const payload = typeof detail === 'string' ? detail : JSON.stringify(detail);
-  sp('WN_HIK_Log_Write', {
+  trackLogWrite(sp('WN_HIK_Log_Write', {
     employee_id: employee_id ?? null,
     device_id: device_id ?? null,
     action,
     ok: ok ? 1 : 0,
     detail: payload ?? null,
-  }).catch((e) => console.error('[db] logSync failed:', e.message));
+  }).catch((e) => console.error('[db] logSync failed:', e.message)));
 
   if (_logSyncSubscriber) {
     try {
@@ -477,17 +498,17 @@ export function logSync(employee_id, device_id, action, ok, detail) {
   }
 }
 
-// Fire-and-forget admin audit log.
+// Admin audit log. Callers don't wait.
 export function logAudit(actor, action, target, ip, detail) {
   const payload = typeof detail === 'string' ? detail : JSON.stringify(detail);
   const fullAction = `AUDIT:${action}`;
-  sp('WN_HIK_Log_Write', {
+  trackLogWrite(sp('WN_HIK_Log_Write', {
     employee_id: null,
     device_id: null,
     action: fullAction,
     ok: 1,
     detail: JSON.stringify({ actor: actor || 'system', target: target || '', ip: ip || '', info: payload }),
-  }).catch((e) => console.error('[db] logAudit failed:', e.message));
+  }).catch((e) => console.error('[db] logAudit failed:', e.message)));
 }
 
 // Machines are provisioned in the DB. On startup, upsert entries from

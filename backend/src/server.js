@@ -3,7 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { initDb, getRow, getRows, run, sp, getAllDevices, getDeviceById, seedDevices, logSync, logAudit, setLogSyncSubscriber, dashUserIdByUsername } from './db.js';
+import { initDb, getRow, getRows, run, sp, getAllDevices, getDeviceById, seedDevices, logSync, logAudit, setLogSyncSubscriber, dashUserIdByUsername, hasLogWrites, settleLogWrites } from './db.js';
 import * as isapi from './isapi.js';
 import { devicesRouter } from './routes/devices.js';
 import { cardsRouter } from './routes/cards.js';
@@ -67,6 +67,18 @@ app.use(async (req, res, next) => {
       : 'Service temporarily unavailable.';
     res.status(503).json({ ok: false, error: clientMsg });
   }
+});
+
+// Hold each JSON response until the log entries it caused are saved; a
+// serverless instance may be frozen the moment the response is sent.
+app.use('/api', (req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (body) => {
+    if (!hasLogWrites()) return json(body);
+    settleLogWrites().then(() => json(body)).catch((e) => console.error('[server] response failed:', e.message));
+    return res;
+  };
+  next();
 });
 
 // Apply login rate limiter to auth routes
@@ -965,6 +977,13 @@ app.get('/api/stats', async (req, res) => {
   }
 });
 
+// Unlocks from the mobile app are logged as plain text by that app:
+// "Unlocked from the app by NAME (EMAIL) for OFFICE".
+function appUnlockActor(l) {
+  if (l.action !== 'mobile-unlock') return null;
+  return /^Unlocked from the app by (.+?) \([^()]*\)/.exec(l.detail || '')?.[1] || null;
+}
+
 // Admin Audit Log API
 app.get('/api/audit-logs', async (req, res) => {
   try {
@@ -1006,7 +1025,7 @@ app.get('/api/audit-logs', async (req, res) => {
         ts: l.ts,
         action: String(l.action).replace(/^AUDIT:/, ''),
         rawAction: l.action,
-        actor: typeof info === 'object' && info?.actor ? info.actor : (String(l.action).startsWith('AUDIT:') ? 'admin' : 'system'),
+        actor: typeof info === 'object' && info?.actor ? info.actor : (appUnlockActor(l) || (String(l.action).startsWith('AUDIT:') ? 'admin' : 'system')),
         target: typeof info === 'object' && info?.target ? info.target : (l.device_name || ''),
         device_name: l.device_name || '',
         ip: typeof info === 'object' && info?.ip ? info.ip : '',
