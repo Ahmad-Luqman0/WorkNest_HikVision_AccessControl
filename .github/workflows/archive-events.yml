@@ -1,0 +1,28 @@
+name: Save door events
+
+# Asks the live site to copy new door events from the machines into the
+# database, so they are saved even when nobody has the dashboard open.
+# GitHub can start these runs late; each run continues from the last saved
+# event, so a late or missed run loses nothing.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: archive-events
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Save new events
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }} # only needed if set in Vercel too
+        run: >
+          curl --fail-with-body -sS --max-time 75 --retry 2 --retry-delay 10
+          -H "Authorization: Bearer $CRON_SECRET"
+          https://worknest-accesscontrol.vercel.app/api/cron/archive-events

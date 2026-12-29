@@ -9,6 +9,10 @@
     {
       "path": "/api/cron/online-check",
       "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/cron/archive-events",
+      "schedule": "0 15 * * *"
     }
   ],
   "functions": {

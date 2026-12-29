@@ -596,50 +596,101 @@ export async function syncUsersTable() {
   return { users: people.size };
 }
 
-// Copy each online machine's recent door events into the permanent
-// WN_HIK_Events archive (deduplicated by the device's own event serial).
-export async function archiveEvents() {
-  const devices = (await getAllDevices()).filter((d) => d.online);
+// ---- Door event archive ----------------------------------------------------
+// Copies door events from the machines into WN_HIK_Events. Each machine keeps
+// months of events, so a run continues from the last archived one and works
+// forward, oldest first: however long nobody looked, and even if a run is cut
+// short, the next one picks up where it stopped and nothing is skipped.
+const ARCHIVE_PAGE = 30; // the firmware never returns more per request
+const ARCHIVE_OVERLAP_MS = 10 * 60000; // re-read a little, in case a clock was set back
+const ARCHIVE_FIRST_DAYS = 30; // how far back to go for a machine with no history
+
+// Saves the events that aren't archived yet; returns how many were new.
+async function saveEvents(dev, list) {
+  const rows = list
+    .map((e) => [
+      dev.id, dev.name, e.employeeNoString ? String(e.employeeNoString) : null, e.name || null,
+      e.cardNo ? String(e.cardNo) : null, Number(e.minor) || null, categoryLabel(e.minor),
+      Number(e.serialNo) || null, String(e.time || '').slice(0, 19),
+    ])
+    .filter((r) => r[7] && r[8].length === 19);
+  if (!rows.length) return 0;
+  const insert = async (part) => {
+    const r = await run(
+      `INSERT INTO dbo.WN_HIK_Events (device_id, device_name, employee_no, name, card_no, access_event, access_event_details, machine_event_no, event_time)
+       SELECT v.* FROM (VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,CAST(? AS DATETIME))').join(',')})
+         v (device_id, device_name, employee_no, name, card_no, access_event, access_event_details, machine_event_no, event_time)
+       WHERE NOT EXISTS (SELECT 1 FROM dbo.WN_HIK_Events e
+         WHERE e.device_id = v.device_id AND e.machine_event_no = v.machine_event_no AND e.event_time = v.event_time)`,
+      part.flat()
+    );
+    return r.changes;
+  };
+  try {
+    return await insert(rows);
+  } catch (e) {
+    if (![2601, 2627].includes(e.number)) throw e;
+    // Another run saved some of these at the same moment — take them one by one.
+    let n = 0;
+    for (const r of rows) {
+      try { n += await insert([r]); } catch (x) { if (![2601, 2627].includes(x.number)) throw x; }
+    }
+    return n;
+  }
+}
+
+async function archiveDevice(dev, deadline) {
+  // A machine whose clock once ran ahead must not hide everything after it.
+  const last = await getRow(
+    `SELECT CONVERT(varchar(19), MAX(event_time), 126) AS t FROM dbo.WN_HIK_Events
+     WHERE device_id = ? AND event_time <= DATEADD(hour, 1, GETDATE())`, [dev.id]);
+  // Machine and database times are both Pakistan wall-clock time.
+  const from = last?.t
+    ? Date.parse(`${String(last.t).slice(0, 19)}Z`) - ARCHIVE_OVERLAP_MS
+    : Date.now() + 5 * 3600000 - ARCHIVE_FIRST_DAYS * 86400000;
+  const startTime = `${new Date(from).toISOString().slice(0, 19)}+05:00`;
   let saved = 0;
+  let pos = 0;
+  for (;;) {
+    if (Date.now() > deadline) return { saved, done: false };
+    const page = await isapi.searchEvents(dev, pos, ARCHIVE_PAGE, { timeout: 5000, startTime });
+    if (!page.list.length) break;
+    saved += await saveEvents(dev, page.list);
+    pos += page.list.length;
+    if (pos >= page.total) break;
+  }
+  if (!saved && Date.now() < deadline && (dev.id + Math.floor(Date.now() / 900000)) % 8 === 0) {
+    // Nothing new by time. Every couple of hours also look at the newest
+    // entries themselves, since a machine that lost its clock stamps fresh
+    // events with an old date. Not every run: this lookup takes seconds.
+    const head = await isapi.searchEvents(dev, 0, 1, { timeout: 5000 });
+    if (head.total) {
+      const tail = await isapi.searchEvents(dev, Math.max(0, head.total - ARCHIVE_PAGE), ARCHIVE_PAGE, { timeout: 5000 });
+      saved += await saveEvents(dev, tail.list);
+    }
+  }
+  return { saved, done: true };
+}
+
+// Archive every online machine, or only those at the given locations. Stops
+// starting new work after budgetMs (serverless requests are cut at 60s).
+export async function archiveEvents({ locationIds = null, budgetMs = 25000 } = {}) {
+  const deadline = Date.now() + budgetMs;
+  const devices = (await getAllDevices())
+    .filter((d) => d.online && (!locationIds || locationIds.includes(Number(d.location_id))));
+  const total = { machines: devices.length, saved: 0, unfinished: 0, failed: 0 };
   await Promise.all(devices.map(async (dev) => {
     try {
-      const head = await isapi.searchEvents(dev, 0, 1, { timeout: 2000 });
-      if (!head.total) return;
-      // The firmware caps event pages at 30 results regardless of maxResults —
-      // walk the tail with a strict limit so background jobs don't stall.
-      let pos = Math.max(0, head.total - 60);
-      const recent = [];
-      while (pos < head.total && recent.length < 90) {
-        const page = await isapi.searchEvents(dev, pos, 30, { timeout: 2000 });
-        if (!page.list.length) break;
-        recent.push(...page.list);
-        pos += page.list.length;
-      }
-      const maxRow = await getRow(`SELECT MAX(machine_event_no) AS m, CONVERT(varchar(19), MAX(event_time), 126) AS mt FROM dbo.WN_HIK_Events WHERE device_id=?`, [dev.id]);
-      const lastSerial = Number(maxRow?.m) || 0;
-      const lastTime = maxRow?.mt ? String(maxRow.mt).slice(0, 19) : null;
-      for (const e of recent) {
-        const serial = Number(e.serialNo) || null;
-        const t = String(e.time || '').slice(0, 19);
-        if (!t || t.length < 19) continue;
-        // Fast-path skip for already-archived tail re-reads — but only when
-        // the event time isn't newer than what's archived: a factory-reset
-        // machine restarts serials at 1, and serial alone would silently
-        // swallow all its fresh events.
-        if (serial && serial <= lastSerial && lastTime && t <= lastTime) continue;
-        try {
-          await run(
-            'INSERT INTO dbo.WN_HIK_Events (device_id, device_name, employee_no, name, card_no, access_event, access_event_details, machine_event_no, event_time) VALUES (?,?,?,?,?,?,?,?,?)',
-            [dev.id, dev.name, e.employeeNoString ? String(e.employeeNoString) : null, e.name || null,
-             e.cardNo ? String(e.cardNo) : null, Number(e.minor) || null, categoryLabel(e.minor), serial, t]
-          );
-          saved++;
-        } catch { /* duplicate serial — already archived */ }
-      }
-    } catch { /* machine went away mid-run — next cycle */ }
+      const r = await archiveDevice(dev, deadline);
+      total.saved += r.saved;
+      if (!r.done) total.unfinished++;
+    } catch (e) {
+      total.failed++; // the next run continues where this one stopped
+      console.warn(`[archive] ${dev.name}: ${e.message}`);
+    }
   }));
-  if (saved) console.log(`[archive] stored ${saved} new door event(s)`);
-  return { saved };
+  if (total.saved) console.log(`[archive] stored ${total.saved} new door event(s)`);
+  return total;
 }
 
 // Replay queued operations against machines that are back online. Ops for

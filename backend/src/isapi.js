@@ -365,10 +365,11 @@ export async function searchPersons(device, position = 0, maxResults = 30, { tim
   };
 }
 
-// Page through the terminal's own access-event log (entries, door events).
-export async function searchEvents(device, position = 0, maxResults = 30, { timeout = 2500 } = {}) {
+// Page through the terminal's own access-event log (entries, door events),
+// oldest first. startTime ("2026-12-29T12:00:00+05:00") skips earlier events.
+export async function searchEvents(device, position = 0, maxResults = 30, { timeout = 2500, startTime } = {}) {
   const body = {
-    AcsEventCond: { searchID: 'hik-dash-ev', searchResultPosition: position, maxResults, major: 5, minor: 0 },
+    AcsEventCond: { searchID: 'hik-dash-ev', searchResultPosition: position, maxResults, major: 5, minor: 0, ...(startTime ? { startTime } : {}) },
   };
   const res = await req(device, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', { json: body, timeout });
   if (!res.ok) throw new Error(`event search failed (${res.status}): ${res.text.slice(0, 160)}`);

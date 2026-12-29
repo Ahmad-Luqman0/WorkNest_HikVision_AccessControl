@@ -110,6 +110,28 @@ app.get('/api/cron/online-check', async (req, res) => {
     res.status(500).json({ ok: false, error: String(e.message || e) });
   }
 });
+
+// Saves new door events while nobody has the dashboard open. Called every 15
+// minutes by .github/workflows/archive-events.yml, and once a day by Vercel as
+// a backstop. Runs at most every 5 minutes and returns only counts.
+app.get('/api/cron/archive-events', async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  if (secret && req.get('authorization') !== `Bearer ${secret}`) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  try {
+    const last = await sp('WN_HIK_Settings_Get', { key: 'events_cron_at' });
+    if (Number(last[0]?.value) > Date.now() - 5 * 60000) return res.json({ ok: true, skipped: true });
+    await sp('WN_HIK_Settings_Set', { key: 'events_cron_at', value: String(Date.now()) });
+    // Location ids to cover: I-8 only, unless ARCHIVE_LOCATIONS says otherwise.
+    const locationIds = String(process.env.ARCHIVE_LOCATIONS || '1').split(',').map(Number).filter(Boolean);
+    const r = await asSystem(() => archiveEvents({ locationIds, budgetMs: 40000 }));
+    res.json({ ok: true, ...r });
+  } catch (e) {
+    console.error('[cron] archive-events:', e.message);
+    res.status(500).json({ ok: false, error: 'archive failed' });
+  }
+});
 // Connectivity diagnostic: probe one machine from THIS deployment and report
 // the raw outcome — separates "machine down" from "this network can't reach
 // the site" (e.g. the office router filtering foreign traffic).
