@@ -5792,7 +5792,7 @@ async function logs() {
   clearInterval(_autoTimer);
   _autoTimer = setInterval(() => {
     if (current === 'logs' && $('#modalBackdrop').hidden && !$('#loginOverlay')) loadLogTable(true);
-  }, 15000);
+  }, 60000);
   content.innerHTML = '';
   content.appendChild(el(`<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px">
       <label class="hint">Show</label>
