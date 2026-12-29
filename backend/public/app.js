@@ -7208,7 +7208,7 @@ async function auditView() {
     if (!fresh?.ok || !idle() || fresh.logs?.[0]?.id === allLogs[0]?.id) return;
     allLogs = fresh.logs || [];
     renderAuditRows();
-  }, 15000);
+  }, 60000);
 
   $('#auditSearchInput')?.addEventListener('input', (e) => {
     _auditSearch = e.target.value;
