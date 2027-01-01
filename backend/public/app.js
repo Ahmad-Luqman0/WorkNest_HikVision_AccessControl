@@ -1653,8 +1653,8 @@ let _cmdCachedDevs = [];
 let _deviceFilter = 'all';
 let _deviceSearch = '';
 
-// Admin-only location filter (Machines + Users pages). Non-admin logins only
-// ever receive one site's machines from the server, so they never see it.
+// Location filter (Machines + Users pages), for anyone whose machines span more
+// than one site. The server already limits which sites a login receives.
 let _locFilter = (() => { try { return localStorage.getItem('wn_loc_filter') || 'all'; } catch { return 'all'; } })();
 function siteLocations(devs) {
   const m = new Map();
@@ -1662,15 +1662,15 @@ function siteLocations(devs) {
   return [...m.entries()].map(([id, name]) => ({ id, name }));
 }
 function applyLocFilter(devs) {
-  if (dashRole !== 'admin' || _locFilter === 'all') return devs;
+  if (_locFilter === 'all') return devs;
   const locs = siteLocations(devs);
   if (!locs.some((l) => l.id === _locFilter)) { _locFilter = 'all'; return devs; }
   return devs.filter((d) => String(d.location_id) === _locFilter);
 }
-// Dropdown markup; '' when not admin or only one site exists.
+// Dropdown markup; '' when this login has only one site.
 function locFilterHtml(devs) {
   const locs = siteLocations(devs);
-  if (dashRole !== 'admin' || locs.length < 2) return '';
+  if (locs.length < 2) return '';
   return `<label class="hint" for="locFilter" style="font-size:12px;margin-right:6px;">Location</label>
     <select id="locFilter" style="padding:6px 10px;font-size:12.5px;margin-right:8px;">
       <option value="all" ${_locFilter === 'all' ? 'selected' : ''}>All locations</option>
@@ -2456,7 +2456,7 @@ async function devices() {
   if (!content.querySelector('table') && !content.querySelector('.devices-kpi-grid')) {
     content.innerHTML = skeletonTable(['Name', 'Address', 'Model', 'Status', ''], 4);
   }
-  const listAll = await api.get('/devices');
+  const [listAll] = await Promise.all([api.get('/devices'), roleReady]);
   if (Array.isArray(listAll)) _cmdCachedDevs = listAll;
   if (current !== 'devices') return; // view changed while loading
   const list = Array.isArray(listAll) ? applyLocFilter(listAll) : listAll;
@@ -3006,7 +3006,7 @@ async function users() {
       </div>
       <div id="u_table">${skeletonTable(['Emp #', 'Name', 'Room', 'Role', 'Machines', 'Valid until', 'Credentials', ''], 6)}</div>`;
   }
-  const devsAll = await api.get('/devices');
+  const [devsAll] = await Promise.all([api.get('/devices'), roleReady]);
   if (current !== 'users') return; // view changed while loading
   const devs = Array.isArray(devsAll) ? applyLocFilter(devsAll) : devsAll;
   $('#viewActions').innerHTML = Array.isArray(devsAll) ? locFilterHtml(devsAll) : '';
@@ -6367,10 +6367,12 @@ function resetDashPasswordModal(username, me) {
 }
 
 // Reveal the Dashboard Users nav item for admins (server enforces regardless).
+// Pages with admin-only parts await roleReady, or they would draw as a regular
+// user's when opened before the answer arrives.
 let dashRole = 'user';
-(async () => {
+const roleReady = (async () => {
   try {
-    const me = await api.get('/auth/me');
+    const me = await api.get('/auth/me').catch(() => api.get('/auth/me')); // one retry
     if (me.ok) dashRole = me.role || 'user';
     if (me.ok && me.role === 'admin') {
       $('#navDashUsers').style.display = '';
